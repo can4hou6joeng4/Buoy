@@ -46,6 +46,10 @@ inputs:
     description: '账号之间的请求间隔秒数，用于规避 AnyRouter WAF 频率控制'
     required: false
     default: '300'
+  browser-checkin-enabled:
+    description: '接口签到失败时是否使用完整浏览器会话兜底'
+    required: false
+    default: 'true'
 
 runs:
   using: 'composite'
@@ -80,6 +84,8 @@ runs:
         ANYROUTER_ACCOUNTS: ${{ inputs.accounts }}
         # 账号之间的请求间隔，用于规避 WAF 频率控制
         ACCOUNT_DELAY_SECONDS: ${{ inputs.account-delay-seconds }}
+        # 接口失败时是否使用完整浏览器会话兜底
+        BROWSER_CHECKIN_ENABLED: ${{ inputs.browser-checkin-enabled }}
         # 是否显示脱敏信息
         SHOW_SENSITIVE_INFO: ${{ inputs.show-sensitive-info }}
         # 通知配置

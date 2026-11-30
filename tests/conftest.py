@@ -30,6 +30,7 @@ def instant_retry_delay(monkeypatch: pytest.MonkeyPatch):
 	from core.checkin_service import CheckinService
 
 	monkeypatch.setattr(CheckinService.Config.Retry, 'DELAY_SECONDS', 0)
+	monkeypatch.setattr(CheckinService.Config.Browser, 'WAF_COOKIE_WAIT_MS', 0)
 
 
 def assert_json_contains(actual: dict[str, Any], expected: dict[str, Any]) -> None:

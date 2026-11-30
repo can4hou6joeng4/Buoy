@@ -1,6 +1,8 @@
 import asyncio
 import json
+import math
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -24,6 +26,7 @@ class CheckinService:
 
 			BASE = 'https://anyrouter.top'
 			LOGIN = f'{BASE}/login'
+			SIGN_IN = f'{BASE}/sign-in'
 			PROFILE = f'{BASE}/profile'
 			API_BASE = f'{BASE}/api'
 			AUTH_LOGIN = f'{API_BASE}/user/login'
@@ -44,6 +47,7 @@ class CheckinService:
 			GITHUB_STEP_SUMMARY = 'GITHUB_STEP_SUMMARY'
 			REFRESHED_ACCOUNTS_FILE = 'ANYROUTER_REFRESHED_ACCOUNTS_FILE'
 			ACCOUNT_DELAY_SECONDS = 'ACCOUNT_DELAY_SECONDS'
+			BROWSER_CHECKIN_ENABLED = 'BROWSER_CHECKIN_ENABLED'
 			CI = 'CI'
 			GITHUB_ACTIONS = 'GITHUB_ACTIONS'
 
@@ -70,6 +74,10 @@ class CheckinService:
 				'--disable-features=VizDisplayCompositor',
 				'--no-sandbox',
 			]
+			# 页面上下文 fetch 的超时，避免 WAF 挑战或网络挂起时无限等待
+			FETCH_TIMEOUT_MS = 30000
+			# 等待 ESA 挑战脚本写入 WAF cookies 的最长时间
+			WAF_COOKIE_WAIT_MS = 30000
 
 		class WAF:
 			"""WAF 配置"""
@@ -87,6 +95,13 @@ class CheckinService:
 				'sorry, you have been blocked',
 			)
 
+			# 阿里云 ESA 的 JS 挑战页也可能以 HTTP 200 返回。此时请求同样
+			# 没有到达业务接口，不能据此判定账号或密码错误。
+			CHALLENGE_MARKERS = (
+				'acw_sc__v2',
+				'arg1=',
+			)
+
 			# 浏览器加载登录页失败时，只有 TLS/超时/网络类错误归为上游故障；
 			# Playwright 启动失败等本地问题仍按普通失败处理，让工作流变红。
 			BROWSER_UPSTREAM_MARKERS = (
@@ -99,6 +114,7 @@ class CheckinService:
 				'net::err_',
 				'err_connection',
 				'econnreset',
+				'execution context was destroyed',
 			)
 
 		class Checkin:
@@ -111,8 +127,32 @@ class CheckinService:
 				'今天已签到',
 				'已经签到',
 				'已签到',
+				'重复签到',
 				'already checked',
 				'already signed',
+				'no reward',
+			)
+
+			# 站点关闭签到时不应继续提交签到请求；这类文案需要与普通业务失败区分。
+			INACTIVE_MARKERS = (
+				'未开启签到',
+				'签到未开启',
+				'签到功能未开启',
+				'签到未开放',
+				'not support checkin',
+				'checkin not supported',
+				'checkin is disabled',
+			)
+
+			# 业务层限流与 ESA WAF 限流同属上游问题：继续逐账号重试只会延长封禁。
+			RATE_LIMIT_MARKERS = (
+				'请求次数过多',
+				'请求过多',
+				'请求过于频繁',
+				'限流',
+				'too many requests',
+				'rate limit',
+				'rate_limit',
 			)
 
 		class Retry:
@@ -190,6 +230,15 @@ class CheckinService:
 		attempts: int
 		url: str = 'https://anyrouter.top/login'
 
+	@dataclass(frozen=True)
+	class CheckinStatus:
+		"""GET /api/user/checkin 的预检结论"""
+
+		# proceed / already_done / inactive / waf / authentication_failed / upstream_fault
+		action: str
+		message: str = ''
+		fault: Any = None
+
 	def __init__(self):
 		self.refreshed_credentials_count = 0
 		self.updated_accounts_count = 0
@@ -197,6 +246,7 @@ class CheckinService:
 		self._waf_cookies_cache: dict[str, str] | None = None
 		self._waf_blocked = False
 		self._last_waf_error: str | None = None
+		self._browser_mode = False
 
 	def _mark_account_updated(self, account_info: dict[str, Any]) -> None:
 		"""同一账号在一次运行内可能同时更新凭据和名称，只计数一次。"""
@@ -210,6 +260,11 @@ class CheckinService:
 	def waf_blocked(self) -> bool:
 		"""本次运行是否已触发 WAF 限流（后续账号应跳过网络请求）。"""
 		return self._waf_blocked
+
+	@property
+	def browser_mode(self) -> bool:
+		"""本次运行是否已切换到浏览器完整流程。"""
+		return self._browser_mode
 
 	async def check_infrastructure(
 		self,
@@ -359,6 +414,12 @@ class CheckinService:
 			logger.error('缺少有效的访问令牌/登录 cookie，且未配置 username/password', account_name=account_name)
 			return False, None, None
 
+		# WAF 已把接口路径拦住时，后续账号直接使用完整浏览器会话，
+		# 避免继续用 httpx 请求延长封禁，也避免提前跳过剩余账号。
+		if self._browser_mode and self._can_use_browser_fallback(account_info):
+			logger.processing('使用浏览器完整流程处理账号...', account_name)
+			return await self._check_in_with_browser(account_info, account_name, privacy_handler)
+
 		# 步骤1：获取 WAF cookies
 		waf_cookies = await self._get_waf_cookies_with_playwright(account_name)
 		if not waf_cookies:
@@ -407,7 +468,13 @@ class CheckinService:
 						privacy_handler=privacy_handler,
 					)
 					if user_info.get('reason') == 'waf_rate_limited':
-						return False, None, self._build_waf_fault()
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
+							None,
+							self._build_waf_fault(),
+						)
 					needs_refresh = user_info.get('reason') == 'authentication_failed'
 
 				if needs_refresh:
@@ -424,11 +491,19 @@ class CheckinService:
 						account_info=account_info,
 					)
 					if refresh_fault:
-						return False, user_info, refresh_fault
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
+							user_info,
+							refresh_fault,
+						)
 					if refresh_error:
 						logger.error(refresh_error, account_name=account_name)
-						return (
-							False,
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
 							{'success': False, 'error': refresh_error, 'reason': 'credential_refresh_failed'},
 							None,
 						)
@@ -443,7 +518,13 @@ class CheckinService:
 						privacy_handler=privacy_handler,
 					)
 					if user_info.get('reason') == 'waf_rate_limited':
-						return False, None, self._build_waf_fault()
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
+							None,
+							self._build_waf_fault(),
+						)
 
 				if user_info and user_info.get('success'):
 					resolved_name = user_info.get('account_name')
@@ -454,7 +535,13 @@ class CheckinService:
 					logger.info(user_info['display'], account_name)
 				elif user_info:
 					logger.warning(user_info.get('error', '未知错误'), account_name)
-					return False, user_info, None
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						user_info,
+						None,
+					)
 
 				logger.debug(
 					message='执行签到',
@@ -468,6 +555,38 @@ class CheckinService:
 					'X-Requested-With': 'XMLHttpRequest',
 					'Referer': self.Config.URLs.PROFILE,
 				})  # fmt: skip
+
+				# 工作流每 6 小时触发一次。先读取当天签到状态，已签到时不再重复 POST，
+				# 可显著减少签到接口的请求次数；状态不明确时继续原 POST 流程。
+				preflight = await self._preflight_checkin_status(client, checkin_headers, account_name)
+				if preflight.action == 'already_done':
+					logger.info('今日已签到，跳过重复签到请求', account_name=account_name)
+					if user_info is not None:
+						user_info['checkin_already_done'] = True
+					return True, user_info, None
+				if preflight.action == 'inactive':
+					logger.warning(preflight.message or '站点当前未开放签到', account_name=account_name)
+					if user_info is not None:
+						user_info['checkin_inactive'] = True
+					return False, user_info, None
+				if preflight.action == 'waf':
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						user_info,
+						preflight.fault,
+					)
+				if preflight.action == 'authentication_failed':
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						{'success': False, 'error': preflight.message, 'reason': 'authentication_failed'},
+						None,
+					)
+				if preflight.action == 'upstream_fault':
+					return False, user_info, preflight.fault
 
 				response = await self._post_checkin_with_retry(
 					client=client,
@@ -485,7 +604,13 @@ class CheckinService:
 				if self._is_waf_block_response(response):
 					fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
 					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
-					return False, user_info, fault
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						user_info,
+						fault,
+					)
 
 				# 签到接口 5xx 属于服务端故障，与账号凭据无关
 				if response.status_code >= 500:
@@ -496,9 +621,22 @@ class CheckinService:
 					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
 					return False, user_info, fault
 
-				# HTTP 请求失败
+				# HTTP 请求失败。401/403 可能是登录会话在签到前失效，
+				# 允许浏览器兜底重新登录后再试一次。
 				if response.status_code != 200:
 					logger.error(f'签到失败 - HTTP {response.status_code}', account_name)
+					if response.status_code in (401, 403):
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
+							{
+								'success': False,
+								'error': self._build_credential_error(f'HTTP {response.status_code}'),
+								'reason': 'authentication_failed',
+							},
+							None,
+						)
 					return False, user_info, None
 
 				# 处理响应结果
@@ -508,7 +646,13 @@ class CheckinService:
 					if self._is_waf_block_response(response):
 						fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
 						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
-						return False, user_info, fault
+						return await self._try_browser_fallback(
+							account_info,
+							account_name,
+							privacy_handler,
+							user_info,
+							fault,
+						)
 
 					# 如果不是 JSON 响应，检查是否包含成功标识
 					if 'success' in self._read_response_text(response).lower():
@@ -520,6 +664,20 @@ class CheckinService:
 					return False, user_info, None
 
 				return self._handle_checkin_result(result, user_info, account_name)
+
+			except (httpx.TimeoutException, httpx.RequestError) as e:
+				logger.error(
+					message=f'签到请求网络异常 - {str(e)[:50]}...',
+					account_name=account_name,
+					exc_info=True,
+				)
+				return await self._try_browser_fallback(
+					account_info,
+					account_name,
+					privacy_handler,
+					{'success': False, 'error': f'签到请求网络异常：{type(e).__name__}', 'reason': 'network_error'},
+					None,
+				)
 
 			except Exception as e:
 				logger.error(
@@ -541,6 +699,16 @@ class CheckinService:
 			return False, user_info, None
 
 		if result.get('success') is True or result.get('ret') == 1 or result.get('code') == 0:
+			# 现代协议的成功响应必须带有可验证的奖励/日期字段；字段存在但异常时
+			# 不能向通知层报告一个未经确认的签到结果。老版 ret/code 响应保持原样。
+			if result.get('success') is True:
+				validation_error = self._validate_checkin_success(result)
+				if validation_error:
+					logger.error(f'签到结果无法验证 - {validation_error}', account_name)
+					if user_info is not None:
+						user_info['checkin_unverified'] = True
+					return False, user_info, None
+
 			awarded = self._extract_awarded_quota(result)
 			if awarded is not None:
 				if user_info is not None:
@@ -556,7 +724,22 @@ class CheckinService:
 		lowered = error_msg.lower()
 		if any(marker in lowered for marker in self.Config.Checkin.ALREADY_CHECKED_IN_MARKERS):
 			logger.info(f'今日已签到，按成功处理 - {error_msg}', account_name)
+			if user_info is not None:
+				user_info['checkin_already_done'] = True
 			return True, user_info, None
+
+		# 站点主动关闭签到时继续 POST 没有意义，也不应触发浏览器兜底。
+		if any(marker in lowered for marker in self.Config.Checkin.INACTIVE_MARKERS):
+			logger.warning(f'站点未开放签到 - {error_msg}', account_name=account_name)
+			if user_info is not None:
+				user_info['checkin_inactive'] = True
+			return False, user_info, None
+
+		# 业务层限流与 ESA WAF 同属上游限流：熔断后续账号，避免延长封禁。
+		if any(marker in lowered for marker in self.Config.Checkin.RATE_LIMIT_MARKERS):
+			fault = self._mark_waf_blocked(f'签到接口限流：{error_msg}')
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return False, user_info, fault
 
 		# 响应体透传了服务端数据库/网关错误，归类为上游故障
 		fault = self._detect_upstream_fault(error_msg)
@@ -568,15 +751,661 @@ class CheckinService:
 		return False, user_info, None
 
 	@staticmethod
-	def _extract_awarded_quota(result: dict[str, Any]) -> float | None:
+	def _is_valid_quota_award(value: Any) -> bool:
+		"""奖励额度必须是有限的非负整数；bool 在 Python 中也是 int，需要单独排除。"""
+		if isinstance(value, bool):
+			return False
+		if isinstance(value, int):
+			return value >= 0
+		if isinstance(value, float):
+			return math.isfinite(value) and value >= 0 and value.is_integer()
+		return False
+
+	@classmethod
+	def _validate_checkin_success(cls, result: dict[str, Any]) -> str | None:
+		"""
+		校验现代签到成功响应中的关键字段。
+
+		只校验响应中实际出现的字段：站点后续增减字段时仍能正常签到，
+		但 quota_awarded / checkin_date 一旦出现，就必须是可信值。
+		"""
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return None
+
+		if 'quota_awarded' in data and not cls._is_valid_quota_award(data['quota_awarded']):
+			return f'quota_awarded 字段异常：{data["quota_awarded"]!r}'
+
+		if 'checkin_date' in data:
+			value = data['checkin_date']
+			if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+				return f'checkin_date 格式异常：{value!r}'
+			try:
+				datetime.strptime(value, '%Y-%m-%d')
+			except ValueError:
+				return f'checkin_date 不是有效日期：{value!r}'
+
+		return None
+
+	@classmethod
+	def _extract_awarded_quota(cls, result: dict[str, Any]) -> float | None:
 		"""从签到成功响应中提取本次奖励额度。"""
 		data = result.get('data')
 		if not isinstance(data, dict):
 			return None
 		value = data.get('quota_awarded')
-		if isinstance(value, bool) or not isinstance(value, (int, float)):
+		if not cls._is_valid_quota_award(value):
 			return None
 		return float(value)
+
+	async def _preflight_checkin_status(
+		self,
+		client,
+		headers: dict[str, str],
+		account_name: str,
+	) -> CheckinStatus:
+		"""
+		用 GET /api/user/checkin 读取当天签到状态。
+
+		该请求只用于减少重复 POST：状态明确已签到时直接幂等成功；明确关闭签到
+		时不再提交；网络错误、非 JSON、字段缺失等无法确认的情况一律继续原
+		POST 流程，避免接口演进导致漏签。
+		"""
+		try:
+			response = await client.get(
+				url=self.Config.URLs.CHECKIN,
+				headers=headers,
+				timeout=30,
+			)
+		except (httpx.TimeoutException, httpx.RequestError) as exc:
+			logger.warning(
+				f'签到状态预检失败，继续执行签到 - {type(exc).__name__}',
+				account_name=account_name,
+			)
+			return self.CheckinStatus(action='proceed')
+
+		if self._is_waf_block_response(response):
+			fault = self._mark_waf_blocked(f'状态预检 HTTP {response.status_code}')
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return self.CheckinStatus(action='waf', fault=fault)
+
+		if response.status_code >= 500:
+			fault = self.UpstreamFault(
+				reason='upstream_server_error',
+				message=f'签到状态接口返回 HTTP {response.status_code}',
+			)
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return self.CheckinStatus(action='upstream_fault', fault=fault)
+
+		if response.status_code in (401, 403):
+			return self.CheckinStatus(
+				action='authentication_failed',
+				message=self._build_credential_error(f'状态预检 HTTP {response.status_code}'),
+			)
+
+		if response.status_code != 200:
+			logger.warning(
+				f'签到状态预检返回 HTTP {response.status_code}，继续执行签到',
+				account_name=account_name,
+			)
+			return self.CheckinStatus(action='proceed')
+
+		try:
+			result = response.json()
+		except json.JSONDecodeError:
+			logger.warning('签到状态预检响应不是 JSON，继续执行签到', account_name=account_name)
+			return self.CheckinStatus(action='proceed')
+
+		return self._interpret_checkin_status(result)
+
+	def _interpret_checkin_status(self, result: Any) -> CheckinStatus:
+		"""解析 GET /api/user/checkin 的响应；无法确认时返回 proceed。"""
+		if not isinstance(result, dict) or result.get('success') is not True:
+			return self.CheckinStatus(action='proceed')
+
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return self.CheckinStatus(action='proceed')
+
+		if data.get('enabled') is False:
+			return self.CheckinStatus(action='inactive', message='站点当前未开放签到')
+		if data.get('enabled') is not True:
+			return self.CheckinStatus(action='proceed')
+
+		stats = data.get('stats')
+		checked_in_today = stats.get('checked_in_today') if isinstance(stats, dict) else None
+		if checked_in_today is True:
+			return self.CheckinStatus(action='already_done', message='今日已签到')
+		if checked_in_today is False:
+			return self.CheckinStatus(action='proceed')
+
+		# 字段缺失或类型异常时不擅自跳过签到
+		return self.CheckinStatus(action='proceed')
+
+	async def _try_browser_fallback(
+		self,
+		account_info: dict[str, Any],
+		account_name: str,
+		privacy_handler: PrivacyHandler,
+		fallback_user_info: dict[str, Any] | None,
+		fallback_fault: UpstreamFault | None,
+	) -> tuple[bool, dict[str, Any] | None, UpstreamFault | None]:
+		"""接口签到失败后，尝试用完整浏览器会话重新登录并签到。"""
+		if not self._can_use_browser_fallback(account_info):
+			return False, fallback_user_info, fallback_fault
+
+		reason = (fallback_user_info or {}).get('reason')
+		eligible_reasons = (
+			'waf_rate_limited',
+			'authentication_failed',
+			'credential_refresh_failed',
+			'timeout',
+			'network_error',
+		)
+		if fallback_fault is None and reason not in eligible_reasons:
+			return False, fallback_user_info, fallback_fault
+
+		logger.warning('接口签到未完成，改用浏览器完整流程重试', account_name=account_name)
+		# 接口路径命中 WAF 时会先熔断；浏览器兜底需要重新获得一次尝试机会。
+		was_waf_blocked = self._waf_blocked
+		self._waf_blocked = False
+		result = await self._check_in_with_browser(account_info, account_name, privacy_handler)
+		if result[0]:
+			# 浏览器路径可用时，后续账号直接走浏览器，避免再次触发接口 WAF。
+			self._browser_mode = True
+			self._waf_blocked = False
+			self._waf_cookies_cache = None
+		elif was_waf_blocked and not self._waf_blocked:
+			# 浏览器兜底也没有证明接口已恢复时，保持熔断，避免后续账号继续撞 WAF。
+			self._waf_blocked = True
+		return result
+
+	def _can_use_browser_fallback(self, account_info: dict[str, Any]) -> bool:
+		"""浏览器兜底需要账号密码；只有登录会话时无法复用浏览器登录页。"""
+		if not self._browser_checkin_enabled():
+			return False
+		return bool(account_info.get('username') and account_info.get('password'))
+
+	def _browser_checkin_enabled(self) -> bool:
+		"""是否允许在接口失败后切换到完整浏览器流程。"""
+		value = os.getenv(self.Config.Env.BROWSER_CHECKIN_ENABLED, 'false').strip().lower()
+		return value not in ('0', 'false', 'no', 'off')
+
+	async def _check_in_with_browser(
+		self,
+		account_info: dict[str, Any],
+		account_name: str,
+		privacy_handler: PrivacyHandler,
+	) -> tuple[bool, dict[str, Any] | None, UpstreamFault | None]:
+		"""用 Playwright 打开真实登录页，在页面上下文完成登录、查询余额和签到。"""
+		username = account_info.get('username')
+		password = account_info.get('password')
+		if not username or not password:
+			return (
+				False,
+				{'success': False, 'error': '未配置 username/password，无法使用浏览器兜底', 'reason': 'browser_error'},
+				None,
+			)
+
+		browser = None
+		context = None
+		try:
+			async with async_playwright() as p:
+				browser = await self._launch_browser(p, account_name)
+				context = await browser.new_context(
+					user_agent=' '.join(self.Config.Browser.USER_AGENT_PARTS),
+					viewport={'width': 1920, 'height': 1080},
+				)
+				page = await context.new_page()
+
+				logger.processing('浏览器兜底：打开登录页并等待 WAF 校验...', account_name)
+				await page.goto(self.Config.URLs.SIGN_IN, wait_until='domcontentloaded', timeout=60000)
+				form_ready = True
+				try:
+					await page.wait_for_selector('input[name="username"]', state='visible', timeout=20000)
+				except Exception:
+					form_ready = False
+					logger.warning('浏览器兜底：未检测到登录表单，继续使用页面上下文请求接口', account_name=account_name)
+
+				waf_cookies = await self._wait_for_waf_cookies(context)
+				if not waf_cookies:
+					error = '浏览器兜底：登录页未获得完整 WAF cookies'
+					logger.error(error, account_name=account_name)
+					return False, {'success': False, 'error': error, 'reason': 'browser_error'}, None
+				logger.info(f'浏览器兜底：页面已就绪（登录表单：{"是" if form_ready else "否"}）', account_name)
+
+				login_payload = await self._browser_fetch(
+					page,
+					'/api/user/login?turnstile=',
+					{
+						'method': 'POST',
+						'headers': {
+							'Content-Type': 'application/json',
+							'X-Requested-With': 'XMLHttpRequest',
+						},
+						'body': json.dumps({'username': username, 'password': password}),
+					},
+				)
+				login_status = login_payload.get('status')
+				login_text = str(login_payload.get('text') or '')
+				if self._is_waf_text(login_text) or login_status == 429:
+					fault = self._mark_waf_blocked(f'HTTP {login_status}')
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, None, fault
+				if login_status != 200:
+					if isinstance(login_status, int) and login_status >= 500:
+						fault = self.UpstreamFault(
+							reason='upstream_server_error',
+							message=f'浏览器登录返回 HTTP {login_status}',
+						)
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, None, fault
+					return (
+						False,
+						{
+							'success': False,
+							'error': self._build_credential_error(f'浏览器登录返回 HTTP {login_status}'),
+							'reason': 'credential_refresh_failed',
+						},
+						None,
+					)
+
+				try:
+					login_result = json.loads(login_text)
+				except json.JSONDecodeError:
+					if self._looks_like_html_text(login_text):
+						fault = self._mark_waf_blocked(f'HTTP {login_status} 非 JSON 页面')
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, None, fault
+					return False, {
+						'success': False,
+						'error': '浏览器登录未返回有效 JSON',
+						'reason': 'browser_error',
+					}, None
+
+				if not login_result.get('success'):
+					message = str(login_result.get('message') or '账号或密码错误')
+					lowered_message = message.lower()
+					if 'turnstile' in lowered_message or 'captcha' in lowered_message or '验证码' in message:
+						return False, {
+							'success': False,
+							'error': f'浏览器登录需要交互式验证：{message}',
+							'reason': 'browser_error',
+						}, None
+					return False, {
+						'success': False,
+						'error': f'自动刷新账号凭据失败：{message}',
+						'reason': 'credential_refresh_failed',
+					}, None
+
+				bundle = self._parse_auth_bundle(login_result)
+				if not bundle:
+					return False, {
+						'success': False,
+						'error': '浏览器登录响应缺少访问令牌或用户 ID',
+						'reason': 'browser_error',
+					}, None
+
+				session_cookie = await self._get_browser_cookie(context, 'new_api_has_session')
+				if session_cookie:
+					bundle['session_cookie'] = session_cookie
+				else:
+					logger.warning(
+						'浏览器登录未签发 new_api_has_session cookie，下次运行将回退到账号密码登录',
+						tag='凭据',
+					)
+				self._apply_auth_bundle(account_info, bundle)
+				self.refreshed_credentials_count += 1
+				self._mark_account_updated(account_info)
+				access_token = bundle['access_token']
+				logger.success('浏览器兜底：登录成功', account_name)
+
+				# 从个人页发起请求，保证 Referer/Origin 与站点自身签到请求一致。
+				await page.goto(self.Config.URLs.PROFILE, wait_until='domcontentloaded', timeout=60000)
+				await page.wait_for_timeout(1500)
+
+				user_payload = await self._browser_fetch(
+					page,
+					'/api/user/self',
+					{'headers': {'Authorization': f'Bearer {access_token}'}},
+				)
+				user_info = self._parse_browser_user_info(user_payload, privacy_handler)
+				if user_info.get('reason') == 'waf_rate_limited':
+					fault = self._build_waf_fault(f'HTTP {user_payload.get("status")}')
+					self._waf_blocked = True
+					self._waf_cookies_cache = None
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, user_info, fault
+				if not user_info.get('success'):
+					user_status = user_payload.get('status')
+					if isinstance(user_status, int) and user_status >= 500:
+						fault = self.UpstreamFault(
+							reason='upstream_server_error',
+							message=f'浏览器获取用户信息返回 HTTP {user_status}',
+						)
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					logger.warning(user_info.get('error', '未知错误'), account_name)
+					return False, user_info, None
+
+				resolved_name = user_info.get('account_name')
+				if resolved_name and account_info.get('name') != resolved_name:
+					account_info['name'] = resolved_name
+					self._mark_account_updated(account_info)
+				logger.info(user_info['display'], account_name)
+
+				# 与接口流程一致：先读取当天签到状态，已签到时不再重复 POST。
+				# 状态预检是可选的优化请求，超时或失败时必须继续签到，
+				# 不能因为一次预检失败就熔断本次运行的后续账号。
+				try:
+					status_payload = await self._browser_fetch(
+						page,
+						self.Config.URLs.CHECKIN,
+						{'headers': {'Authorization': f'Bearer {access_token}', 'X-Requested-With': 'XMLHttpRequest'}},
+					)
+				except Exception as exc:
+					logger.warning(
+						f'浏览器兜底：签到状态预检失败，继续执行签到 - {type(exc).__name__}',
+						account_name=account_name,
+					)
+					status_payload = None
+
+				if status_payload is not None:
+					status_code = status_payload.get('status')
+					status_text = str(status_payload.get('text') or '')
+					if self._is_waf_text(status_text) or status_code == 429:
+						fault = self._mark_waf_blocked(f'HTTP {status_code}')
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					if isinstance(status_code, int) and status_code >= 500:
+						fault = self.UpstreamFault(
+							reason='upstream_server_error',
+							message=f'浏览器签到状态接口返回 HTTP {status_code}',
+						)
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					if status_code in (401, 403):
+						return False, {
+							'success': False,
+							'error': self._build_credential_error(f'浏览器签到状态预检返回 HTTP {status_code}'),
+							'reason': 'authentication_failed',
+						}, None
+					if status_code == 200:
+						try:
+							status_result = json.loads(status_text)
+						except json.JSONDecodeError:
+							status_result = None
+						if isinstance(status_result, dict):
+							interpreted = self._interpret_checkin_status(status_result)
+							if interpreted.action == 'already_done':
+								logger.info('浏览器兜底：今日已签到，跳过重复签到请求', account_name=account_name)
+								if user_info is not None:
+									user_info['checkin_already_done'] = True
+								return True, user_info, None
+							if interpreted.action == 'inactive':
+								logger.warning(
+									interpreted.message or '站点当前未开放签到',
+									account_name=account_name,
+								)
+								if user_info is not None:
+									user_info['checkin_inactive'] = True
+								return False, user_info, None
+
+				checkin_payload = await self._browser_fetch(
+					page,
+					self.Config.URLs.CHECKIN,
+					{
+						'method': 'POST',
+						'headers': {
+							'Authorization': f'Bearer {access_token}',
+							'X-Requested-With': 'XMLHttpRequest',
+						},
+					},
+				)
+				checkin_status = checkin_payload.get('status')
+				checkin_text = str(checkin_payload.get('text') or '')
+				if self._is_waf_text(checkin_text) or checkin_status == 429:
+					fault = self._mark_waf_blocked(f'HTTP {checkin_status}')
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, user_info, fault
+				if checkin_status != 200:
+					if isinstance(checkin_status, int) and checkin_status >= 500:
+						fault = self.UpstreamFault(
+							reason='upstream_server_error',
+							message=f'浏览器签到返回 HTTP {checkin_status}',
+						)
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					return False, {
+						'success': False,
+						'error': f'浏览器签到返回 HTTP {checkin_status}',
+						'reason': 'browser_error',
+					}, None
+
+				try:
+					checkin_result = json.loads(checkin_text)
+				except json.JSONDecodeError:
+					if self._looks_like_html_text(checkin_text):
+						fault = self._mark_waf_blocked(f'HTTP {checkin_status} 非 JSON 页面')
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					return False, {
+						'success': False,
+						'error': '浏览器签到未返回有效 JSON',
+						'reason': 'browser_error',
+					}, None
+
+				return self._handle_checkin_result(checkin_result, user_info, account_name)
+
+		except Exception as exc:
+			return self._classify_browser_exception(exc, account_name)
+		finally:
+			if context:
+				try:
+					await context.close()
+				except Exception:
+					pass
+			if browser:
+				try:
+					await browser.close()
+				except Exception:
+					pass
+
+	async def _browser_fetch(self, page, url: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
+		"""在页面上下文执行同源 fetch，复用浏览器的 TLS/HTTP2 指纹和 cookies。"""
+		return await page.evaluate(
+			"""
+			async ({ url, options, timeoutMs }) => {
+				const response = await fetch(url, { ...(options ?? {}), signal: AbortSignal.timeout(timeoutMs) });
+				const text = await response.text();
+				return { status: response.status, text };
+			}
+			""",
+			{
+				'url': url,
+				'options': options or {},
+				'timeoutMs': self.Config.Browser.FETCH_TIMEOUT_MS,
+			},
+		)
+
+	@staticmethod
+	async def _get_browser_cookie(context, name: str) -> str:
+		"""从 Playwright 浏览器上下文读取指定 cookie 值。"""
+		try:
+			cookies = await context.cookies()
+		except Exception:
+			return ''
+		for cookie in cookies:
+			if cookie.get('name') == name:
+				value = cookie.get('value')
+				if isinstance(value, str):
+					return value
+		return ''
+
+	async def _wait_for_waf_cookies(self, context, timeout_ms: int | None = None) -> dict[str, str]:
+		"""等待 ESA 挑战脚本写入完整的 WAF cookies。"""
+		if timeout_ms is None:
+			timeout_ms = self.Config.Browser.WAF_COOKIE_WAIT_MS
+
+		deadline = time.monotonic() + timeout_ms / 1000
+		while True:
+			try:
+				cookies = await context.cookies()
+			except Exception:
+				cookies = []
+
+			values = {
+				cookie.get('name'): cookie.get('value')
+				for cookie in cookies
+				if isinstance(cookie, dict) and isinstance(cookie.get('value'), str)
+			}
+			if all(values.get(name) for name in self.Config.WAF.COOKIE_NAMES):
+				return {name: values[name] for name in self.Config.WAF.COOKIE_NAMES}
+			if time.monotonic() >= deadline:
+				return {}
+			await asyncio.sleep(0.5)
+
+	def _parse_browser_user_info(
+		self,
+		payload: dict[str, Any],
+		privacy_handler: PrivacyHandler,
+	) -> dict[str, Any]:
+		"""解析浏览器上下文请求 `/api/user/self` 的结果。"""
+		status = payload.get('status')
+		text = str(payload.get('text') or '')
+		if self._is_waf_text(text) or status == 429:
+			return {
+				'success': False,
+				'error': self._build_waf_fault(f'HTTP {status}').message,
+				'reason': 'waf_rate_limited',
+			}
+		if status in (401, 403):
+			return {
+				'success': False,
+				'error': self._build_credential_error(f'HTTP {status}'),
+				'reason': 'authentication_failed',
+			}
+		if status != 200:
+			return {
+				'success': False,
+				'error': f'获取用户信息失败：HTTP {status}',
+				'reason': 'http_error',
+			}
+
+		try:
+			data = json.loads(text)
+		except json.JSONDecodeError:
+			if self._looks_like_html_text(text):
+				return {
+					'success': False,
+					'error': self._build_waf_fault(f'HTTP {status} 非 JSON 页面').message,
+					'reason': 'waf_rate_limited',
+				}
+			return {
+				'success': False,
+				'error': '用户信息接口返回无效 JSON',
+				'reason': 'browser_error',
+			}
+		return self._format_user_info_data(data, privacy_handler)
+
+	def _format_user_info_data(
+		self,
+		data: Any,
+		privacy_handler: PrivacyHandler,
+	) -> dict[str, Any]:
+		"""把 `/api/user/self` 的 JSON 统一转换为应用层使用的用户信息。"""
+		if not isinstance(data, dict):
+			return {
+				'success': False,
+				'error': '获取用户信息失败：API 错误',
+				'reason': 'api_error',
+			}
+
+		if not data.get('success'):
+			message = str(data.get('message', '获取用户信息失败：API 错误'))
+			reason = self._classify_user_info_failure(message)
+			return {
+				'success': False,
+				'error': self._build_credential_error(message) if reason == 'authentication_failed' else message,
+				'reason': reason,
+			}
+
+		user_data = data.get('data')
+		if not isinstance(user_data, dict):
+			user_data = {}
+		quota = round(user_data.get('quota', 0) / 500000, 2)
+		used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+		account_name = self._extract_account_name(user_data)
+		return {
+			'success': True,
+			'quota': quota,
+			'used_quota': used_quota,
+			'account_name': account_name,
+			'display': privacy_handler.get_safe_balance_display(quota=quota, used=used_quota),
+		}
+
+	def _is_waf_text(self, text: str) -> bool:
+		"""判断响应文本是否命中阿里云 ESA WAF 限流或挑战页特征。"""
+		lowered = (text or '').lower()
+		markers = (*self.Config.WAF.BLOCK_MARKERS, *self.Config.WAF.CHALLENGE_MARKERS)
+		return any(marker in lowered for marker in markers)
+
+	@staticmethod
+	def _looks_like_html_text(text: str) -> bool:
+		"""判断响应文本是否是 HTML 页面（WAF 挑战页或登录重定向页）。"""
+		lowered = (text or '').lstrip().lower()
+		return lowered.startswith('<!doctype html') or lowered.startswith('<html') or '<html' in lowered[:500]
+
+	def _classify_browser_exception(
+		self,
+		exc: Exception,
+		account_name: str,
+	) -> tuple[bool, dict[str, Any] | None, UpstreamFault | None]:
+		"""把浏览器兜底异常区分为上游故障或本地浏览器问题。"""
+		detail = str(exc).strip()
+		lowered = detail.lower()
+		if any(marker in lowered for marker in self.Config.WAF.BROWSER_UPSTREAM_MARKERS):
+			self._waf_blocked = True
+			self._waf_cookies_cache = None
+			fault = self.UpstreamFault(
+				reason='browser_upstream_fault',
+				message=f'浏览器兜底加载 AnyRouter 失败（{detail[:80]}），已暂停本次运行的后续请求',
+			)
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return False, None, fault
+
+		error = f'浏览器兜底失败（{detail[:80] or "未知错误"}）'
+		logger.error(error, account_name=account_name)
+		return False, {'success': False, 'error': error, 'reason': 'browser_error'}, None
+
+	async def _launch_browser(self, playwright, account_name: str):
+		"""优先启动完整 Chromium；缓存缺少完整浏览器时回退到默认发行版。"""
+		headless = self._is_ci_environment()
+		try:
+			return await playwright.chromium.launch(
+				headless=headless,
+				channel='chromium',
+				args=self.Config.Browser.ARGS,
+			)
+		except Exception as exc:
+			# Playwright 默认的无头 shell 在部分网络环境下 TLS 握手失败，
+			# 因此优先使用完整 Chromium；仅当完整浏览器不可用时才回退。
+			logger.warning(
+				f'完整 Chromium 启动失败，回退到默认浏览器（{str(exc)[:80]}）',
+				account_name=account_name,
+			)
+			return await playwright.chromium.launch(
+				headless=headless,
+				args=self.Config.Browser.ARGS,
+			)
+
+	@staticmethod
+	def _is_ci_environment() -> bool:
+		"""CI 环境使用 headless 浏览器；本地保留可见窗口便于排查。"""
+		return any(
+			os.getenv(env) == 'true'
+			for env in (CheckinService.Config.Env.CI, CheckinService.Config.Env.GITHUB_ACTIONS)
+		)
 
 	def _build_api_headers(self, access_token: str = '') -> dict[str, str]:
 		"""构造 AnyRouter 同源 API 请求头，使用新版 Bearer 鉴权。"""
@@ -641,8 +1470,7 @@ class CheckinService:
 		if status == 429:
 			return True
 
-		lowered = self._read_response_text(response).lower()
-		return any(marker in lowered for marker in self.Config.WAF.BLOCK_MARKERS)
+		return self._is_waf_text(self._read_response_text(response))
 
 	@classmethod
 	def _looks_like_html_response(cls, response: Any) -> bool:
@@ -983,18 +1811,9 @@ class CheckinService:
 
 		try:
 			async with async_playwright() as p:
-				# 检测是否在 CI 环境中运行
-				is_ci = any(
-					os.getenv(env) == 'true'
-					for env in (self.Config.Env.CI, self.Config.Env.GITHUB_ACTIONS)
-				)  # fmt: skip
-
 				# 使用标准无痕模式，避免临时目录的潜在问题
 				# CI 环境使用 headless 模式，本地开发可以看到浏览器界面
-				browser = await p.chromium.launch(
-					headless=is_ci,
-					args=self.Config.Browser.ARGS,
-				)
+				browser = await self._launch_browser(p, account_name)
 
 				context = await browser.new_context(
 					user_agent=' '.join(self.Config.Browser.USER_AGENT_PARTS),
@@ -1005,21 +1824,10 @@ class CheckinService:
 
 				logger.processing('步骤 1: 访问登录页面获取初始 cookies...', account_name)
 
-				await page.goto(self.Config.URLs.LOGIN, wait_until='networkidle')
-
-				try:
-					await page.wait_for_function('document.readyState === "complete"', timeout=5000)
-				except Exception:
-					await page.wait_for_timeout(3000)
-
-				cookies = await context.cookies()
-
-				waf_cookies = {}
-				for cookie in cookies:
-					cookie_name = cookie.get('name')
-					cookie_value = cookie.get('value')
-					if cookie_name in self.Config.WAF.COOKIE_NAMES and cookie_value is not None:
-						waf_cookies[cookie_name] = cookie_value
+				# networkidle 在 SPA + WAF 挑战页上容易一直无法稳定；
+				# 先等待 DOM 就绪，再轮询挑战脚本写入的 WAF cookies。
+				await page.goto(self.Config.URLs.LOGIN, wait_until='domcontentloaded', timeout=60000)
+				waf_cookies = await self._wait_for_waf_cookies(context)
 
 				logger.info(f'步骤 1 后获得 {len(waf_cookies)} 个 WAF cookies', account_name)
 
@@ -1124,27 +1932,7 @@ class CheckinService:
 				}
 
 			# API 响应失败
-			if not data.get('success'):
-				message = str(data.get('message', '获取用户信息失败：API 错误'))
-				reason = self._classify_user_info_failure(message)
-				return {
-					'success': False,
-					'error': self._build_credential_error(message) if reason == 'authentication_failed' else message,
-					'reason': reason,
-				}
-
-			# 成功获取用户信息
-			user_data = data.get('data', {})
-			quota = round(user_data.get('quota', 0) / 500000, 2)
-			used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
-			account_name = self._extract_account_name(user_data)
-			return {
-				'success': True,
-				'quota': quota,
-				'used_quota': used_quota,
-				'account_name': account_name,
-				'display': privacy_handler.get_safe_balance_display(quota=quota, used=used_quota),
-			}
+			return self._format_user_info_data(data, privacy_handler)
 
 		except httpx.TimeoutException as exc:
 			return {
