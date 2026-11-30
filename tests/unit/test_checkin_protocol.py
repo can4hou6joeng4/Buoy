@@ -302,6 +302,52 @@ class TestWafRateLimit:
 		assert client.post.await_count == 1, 'WAF 限流后不应再发起签到请求'
 
 	@pytest.mark.asyncio
+	async def test_waf_cookie_failure_is_upstream_fault_and_stops_later_accounts(self):
+		"""浏览器因 TLS/超时无法加载登录页时，应报上游故障并熔断后续账号。"""
+		service = CheckinService()
+		service._last_waf_error = 'net::ERR_SSL_VERSION_OR_CIPHER_MISMATCH at https://anyrouter.top/login'
+		waf_fetch = AsyncMock(return_value=None)
+		account = {'name': 'first', 'username': 'test-user', 'password': 'test-password'}
+
+		with patch.object(service, '_get_waf_cookies_with_playwright', new=waf_fetch):
+			success, user_info, fault = await service.check_in_account(account, 0)
+			second_success, second_user_info, second_fault = await service.check_in_account(
+				{'name': 'second', 'username': 'test-user', 'password': 'test-password'},
+				1,
+			)
+
+		assert success is False
+		assert user_info is None
+		assert fault is not None
+		assert fault.reason == 'waf_cookie_unavailable'
+		assert 'ERR_SSL_VERSION_OR_CIPHER_MISMATCH' in fault.message
+		assert service.waf_blocked is True
+
+		assert second_success is False
+		assert second_user_info is None
+		assert second_fault is not None
+		assert waf_fetch.await_count == 1, '熔断后不应再为后续账号启动浏览器'
+
+	@pytest.mark.asyncio
+	async def test_local_browser_failure_remains_account_failure(self):
+		"""Playwright 启动失败属于本地问题，不应伪装成上游故障。"""
+		service = CheckinService()
+		service._last_waf_error = 'Playwright 启动失败'
+
+		with patch.object(service, '_get_waf_cookies_with_playwright', new=AsyncMock(return_value=None)):
+			success, user_info, fault = await service.check_in_account(
+				{'name': 'local', 'username': 'test-user', 'password': 'test-password'},
+				0,
+			)
+
+		assert success is False
+		assert fault is None
+		assert user_info is not None
+		assert user_info['reason'] == 'browser_error'
+		assert 'Playwright 启动失败' in user_info['error']
+		assert service.waf_blocked is False
+
+	@pytest.mark.asyncio
 	async def test_login_waf_403_returns_upstream_fault(self):
 		service = CheckinService()
 		account = {'username': 'test-user', 'password': 'test-password'}

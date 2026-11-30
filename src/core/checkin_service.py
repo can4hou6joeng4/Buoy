@@ -87,6 +87,20 @@ class CheckinService:
 				'sorry, you have been blocked',
 			)
 
+			# 浏览器加载登录页失败时，只有 TLS/超时/网络类错误归为上游故障；
+			# Playwright 启动失败等本地问题仍按普通失败处理，让工作流变红。
+			BROWSER_UPSTREAM_MARKERS = (
+				'err_ssl',
+				'ssl_error',
+				'ssl_version',
+				'tls',
+				'handshake',
+				'timeout',
+				'net::err_',
+				'err_connection',
+				'econnreset',
+			)
+
 		class Checkin:
 			"""签到响应识别配置"""
 
@@ -182,6 +196,7 @@ class CheckinService:
 		self._updated_account_ids: set[int] = set()
 		self._waf_cookies_cache: dict[str, str] | None = None
 		self._waf_blocked = False
+		self._last_waf_error: str | None = None
 
 	def _mark_account_updated(self, account_info: dict[str, Any]) -> None:
 		"""同一账号在一次运行内可能同时更新凭据和名称，只计数一次。"""
@@ -347,8 +362,28 @@ class CheckinService:
 		# 步骤1：获取 WAF cookies
 		waf_cookies = await self._get_waf_cookies_with_playwright(account_name)
 		if not waf_cookies:
-			logger.error('无法获取 WAF cookies', account_name=account_name)
-			return False, None, None
+			detail = (self._last_waf_error or '').strip()
+			lowered = detail.lower()
+			if any(marker in lowered for marker in self.Config.WAF.BROWSER_UPSTREAM_MARKERS):
+				# 浏览器连登录页都无法加载时，后续账号大概率同样失败；
+				# 记录为上游故障并熔断，避免重复启动浏览器、延长边缘封禁。
+				self._waf_blocked = True
+				self._waf_cookies_cache = None
+				fault = self.UpstreamFault(
+					reason='waf_cookie_unavailable',
+					message=(
+						f'无法获取 WAF cookies：浏览器加载登录页失败（{detail[:80]}），'
+						'已暂停本次运行的后续请求'
+					),
+				)
+				logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+				return False, None, fault
+
+			# Playwright 启动失败、cookie 不完整等本地问题按普通失败处理，
+			# 保留工作流失败状态，避免把本地环境问题误报为 AnyRouter 上游故障。
+			error = f'无法获取 WAF cookies：浏览器加载登录页失败（{detail[:80] or "未知错误"}）'
+			logger.error(error, account_name=account_name)
+			return False, {'success': False, 'error': error, 'reason': 'browser_error'}, None
 
 		# 步骤2：使用 httpx 进行 API 请求
 		async with httpx.AsyncClient(http2=True, timeout=30.0) as client:
@@ -910,6 +945,7 @@ class CheckinService:
 		"""
 		max_attempts = self.Config.Retry.WAF_MAX_ATTEMPTS
 		delay_seconds = self.Config.Retry.DELAY_SECONDS
+		self._last_waf_error = None
 
 		# WAF cookies 在一个运行周期内可复用，避免为每个账号重复启动浏览器并刺激频率控制
 		if self._waf_cookies_cache:
@@ -990,6 +1026,7 @@ class CheckinService:
 				missing_cookies = [c for c in self.Config.WAF.COOKIE_NAMES if c not in waf_cookies]
 
 				if missing_cookies:
+					self._last_waf_error = f'缺少 WAF cookies: {missing_cookies}'
 					logger.error(f'缺少 WAF cookies: {missing_cookies}', account_name)
 					return None
 
@@ -998,6 +1035,7 @@ class CheckinService:
 				return waf_cookies
 
 		except Exception as e:
+			self._last_waf_error = str(e)
 			logger.error(
 				message=f'获取 WAF cookies 时发生错误：{e}',
 				account_name=account_name,
