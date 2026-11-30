@@ -54,7 +54,7 @@ class TestCredentialFaultFlow:
 		content = await_args.kwargs['content']
 		assert '2/2 个账号本次全部认证失败' in content
 		assert CheckinService.Config.Authentication.ACTION_HINT in content
-		assert '重新登录 anyrouter.top 获取新的 session cookie' in content
+		assert '重新登录 anyrouter.top 获取新的访问令牌/登录 cookie' in content
 
 		summary.assert_called_once()
 		summary_kwargs = summary.call_args.kwargs

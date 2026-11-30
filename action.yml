@@ -42,6 +42,10 @@ inputs:
     description: '通知触发条件（failed 表示任意账号失败，balance_changed 表示任意账号余额变化，first_seen 表示新增账号首次建立余额基线）'
     required: false
     default: failed,balance_changed,first_seen
+  account-delay-seconds:
+    description: '账号之间的请求间隔秒数，用于规避 AnyRouter WAF 频率控制'
+    required: false
+    default: '300'
 
 runs:
   using: 'composite'
@@ -74,6 +78,8 @@ runs:
         REPO_VISIBILITY: ${{ github.event.repository.visibility }}
         # 账号配置
         ANYROUTER_ACCOUNTS: ${{ inputs.accounts }}
+        # 账号之间的请求间隔，用于规避 WAF 频率控制
+        ACCOUNT_DELAY_SECONDS: ${{ inputs.account-delay-seconds }}
         # 是否显示脱敏信息
         SHOW_SENSITIVE_INFO: ${{ inputs.show-sensitive-info }}
         # 通知配置
