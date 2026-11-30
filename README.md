@@ -36,8 +36,8 @@
 
 2. **获取账号信息**
   - 访问 [AnyRouter](https://anyrouter.top/register?aff=sL91) 并登录
-  - 打开开发者工具 (F12)
-  - 获取 `session` cookie 和 `New-Api-User` 请求头值
+  - 推荐直接记录登录用户名和密码；首次运行会自动登录并获取新版访问令牌与 `new_api_has_session` 登录 cookie
+  - 也可以从浏览器开发者工具 > Application > Cookies 获取 `new_api_has_session`，无需手动寻找短期 `access_token`
 
 3. **配置环境变量**
   - 进入 fork 后仓库的 `Settings` > `Environments` > `Environment secrets`
@@ -50,7 +50,7 @@
 
 > ⚠️ 关于签到时间的特别说明：
 > - Github Action 可能会[出现延迟](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，所以本定时只能满足 “当天一定会签到”，无法精准控制签到时间。
-> - AnyRouter 主站的签到逻辑似乎是 “本次签到后 24 小时，可再次签到”，似乎并非 “0 点后可再次签到”。
+> - AnyRouter 当前为每日签到一次，重复请求会返回“今日已签到”；本工具将其视为幂等成功。
 
 签到成功后将在 Summary 面板展示签到结果：
 
@@ -96,6 +96,8 @@ jobs:
           telegram-notif-config: ${{ secrets.TELEGRAM_NOTIF_CONFIG }}
           # 可选：通知触发条件，默认在失败、任意账号余额变化、新增账号首次建立基线时通知
           notify-triggers: failed,balance_changed,first_seen
+          # 可选：账号之间的请求间隔秒数，默认 60，用于规避 WAF 频率控制
+          account-delay-seconds: 60
           # ... 其他通知配置
 ```
 
@@ -104,9 +106,12 @@ jobs:
 ### 账号配置
 
 - `name`（可选）：账号显示名称
-- `cookies`：登录后的 session cookie；配置 `username/password` 时可省略，由工作流首次运行自动获取
-- `api_user`：API 用户标识；配置 `username/password` 时可省略，由工作流首次运行自动获取
-- `username` / `password`（可选，成对配置）：仅在 `session` 缺失或明确失效时用于自动刷新凭据
+- `access_token`：新版 Bearer 访问令牌（约 15 分钟有效）；可省略，配置 `username/password` 或 `new_api_has_session` 时自动获取/刷新
+- `cookies`：登录会话 cookie，新版为 HttpOnly 的 `new_api_has_session`；配置 `username/password` 时可省略，由工作流首次运行自动获取
+- `api_user`：API 用户 ID；配置 `username/password` 时可省略，由工作流首次运行自动获取
+- `username` / `password`（推荐，成对配置）：用于自动登录，并在访问令牌/登录会话失效时刷新凭据
+
+> 2026-11 站点改版后，旧的 `session` cookie + `new-api-user` 请求头已失效；请使用上述新版字段。
 
 完整接口链路、独立刷新工具和封禁账号处理方式见
 [AnyRouter 账号密码换取签到凭据流程](docs/anyrouter-credential-login-flow.md)。可直接使用的输入模板位于
@@ -114,15 +119,15 @@ jobs:
 
 #### 凭据自动刷新（Fork 定时工作流）
 
-内置的 Fork 工作流仍负责每 6 小时执行签到。启用自动刷新后，正常情况下继续直接使用已有
-`session/api_user`；只有 `/api/user/self` 明确返回认证失败，或这两个字段尚未生成时，才会使用
-`username/password` 重新登录。刷新成功后，本次运行立即继续签到，并把新的账号配置写回
+内置的 Fork 工作流仍负责每 6 小时执行签到。启用自动刷新后，正常情况下直接复用 `access_token`；
+令牌过期时使用 `new_api_has_session` 静默刷新；登录会话也失效时才使用 `username/password` 重新登录。
+刷新成功后，本次运行立即继续签到，并把新的账号配置写回
 `production` 环境中的 `ANYROUTER_ACCOUNTS` Secret，供后续定时运行使用。
 
 在仓库的 `Settings` > `Environments` > `production` > `Environment secrets` 中配置：
 
 1. `ANYROUTER_ACCOUNTS`：账号数组。首次启用时可以只提供登录凭据；第一次成功运行后会自动补全
-   `cookies.session` 和 `api_user`。
+   `access_token`、`cookies.new_api_has_session` 和 `api_user`。
 2. `BUOY_SECRET_SYNC_TOKEN`：只授予当前仓库访问权、并把仓库 `Environments` 权限设为
    `Read and write` 的 fine-grained PAT。工作流默认的 `GITHUB_TOKEN` 不能管理 Environment Secrets。
 
@@ -138,8 +143,9 @@ jobs:
     "username": "登录用户名或邮箱",
     "password": "登录密码",
     "cookies": {
-      "session": "现有 session，可选"
+      "new_api_has_session": "现有登录会话，可选"
     },
+    "access_token": "现有访问令牌，可选",
     "api_user": "现有用户 ID，可选"
   }
 ]
@@ -147,7 +153,14 @@ jobs:
 
 > 安全说明：自动恢复不可能在没有长期认证材料的情况下完成，因此 GitHub Environment Secret 中会保存
 > AnyRouter 登录密码。同步令牌不得使用经典 PAT 的宽泛权限；应限制到当前仓库和 Environment secrets 写入。
-> 刷新结果只会写入权限为 `0600` 的 Runner 临时文件，日志和 Step Summary 不会输出密码、session 或完整账号 JSON。
+> 刷新结果只会写入权限为 `0600` 的 Runner 临时文件，日志和 Step Summary 不会输出密码、访问令牌、登录 cookie 或完整账号 JSON。
+
+#### 账号请求间隔与 WAF 频率控制
+
+AnyRouter 的阿里云 ESA WAF 会对短时间内的重复请求返回 HTTP 403 HTML（`Denied by http_ratelimit`）。
+Fork 工作流和 Composite Action 默认在账号之间等待 60 秒（`ACCOUNT_DELAY_SECONDS`，Composite Action 也可用
+`account-delay-seconds` 输入覆盖）；本地直接运行默认为 0。若仍触发 WAF，工具会把该账号归为
+`upstream_fault`、停止本次运行剩余请求，并在通知中说明，不会误报为账号凭据失效。
 
 > 兼容性说明：仓库内置的 Fork 工作流只加载 `ANYROUTER_ACCOUNTS`，并以它作为自动写回的唯一持久化目标；
 > 已经存储在 Environment 中的 `ANYROUTER_ACCOUNT_*` Secret 不会被该工作流读取。复合 Action 和本地运行仍支持
@@ -190,14 +203,18 @@ Telegram 通知在 Python 签到阶段发送，随后才执行 Secret 写回；�
 [
   {
     "name": "账号1",
+    "username": "登录用户名或邮箱",
+    "password": "登录密码",
     "cookies": {
-      "session": "..."
+      "new_api_has_session": "..."
     },
+    "access_token": "...",
     "api_user": "12345"
   },
   {
+    "name": "账号2",
     "cookies": {
-      "session": "..."
+      "new_api_has_session": "..."
     },
     "api_user": "67890"
   }
@@ -210,23 +227,23 @@ Telegram 通知在 Python 签到阶段发送，随后才执行 Secret 写回；�
 
 ```bash
 # 每个账号使用独立的环境变量
-ANYROUTER_ACCOUNT_ALICE='{"name": "Alice", "cookies": {"session": "..."}, "api_user": "12345"}'
-ANYROUTER_ACCOUNT_BOB='{"name": "Bob", "cookies": {"session": "..."}, "api_user": "67890"}'
+ANYROUTER_ACCOUNT_ALICE='{"name": "Alice", "cookies": {"new_api_has_session": "..."}, "api_user": "12345"}'
+ANYROUTER_ACCOUNT_BOB='{"name": "Bob", "cookies": {"new_api_has_session": "..."}, "api_user": "67890"}'
 ```
 
 #### 字段覆盖功能
 
-如果 `ANYROUTER_ACCOUNTS` 中的账号有 `api_user` 字段，系统会自动查找后缀包含该 `api_user` 值的 `ANYROUTER_ACCOUNT_*` 环境变量，并用其中的字段覆盖原有配置。这样您可以只更新 `cookies` 而无需重复填写其他字段：
+如果 `ANYROUTER_ACCOUNTS` 中的账号有 `api_user` 字段，系统会自动查找后缀包含该 `api_user` 值的 `ANYROUTER_ACCOUNT_*` 环境变量，并用其中的字段覆盖原有配置。这样您可以只更新登录凭据而无需重复填写其他字段：
 
 ```bash
 # 在 `ANYROUTER_ACCOUNTS` 中配置完整的账号信息
-ANYROUTER_ACCOUNTS='[{"name": "Alice", "api_user": "12427", "cookies": { "session": "old_session" }}]'
+ANYROUTER_ACCOUNTS='[{"name": "Alice", "api_user": "12427", "cookies": { "new_api_has_session": "old_session" }}]'
 
-# 使用 api_user 匹配，只包含 `cookies` 字段
+# 使用 api_user 匹配，只包含 `cookies`/`access_token` 字段
 # 以下格式都能匹配 `api_user="12427"` 的账号：
-ANYROUTER_ACCOUNT_12427='{"cookies": { "session": "new_session" }}'  # ✅
-ANYROUTER_ACCOUNT_12427_ALICE='{"cookies": { "session": "new_session" }}'  # ✅ 可添加可读后缀
-12427_ANYROUTER_ACCOUNT_ALICE='{"cookies": { "session": "new_session" }}'  # ❌ 必须以 `ANYROUTER_ACCOUNT_` 开头
+ANYROUTER_ACCOUNT_12427='{"cookies": { "new_api_has_session": "new_session" }}'  # ✅
+ANYROUTER_ACCOUNT_12427_ALICE='{"access_token": "new_token"}'  # ✅ 可添加可读后缀
+12427_ANYROUTER_ACCOUNT_ALICE='{"cookies": { "new_api_has_session": "new_session" }}'  # ❌ 必须以 `ANYROUTER_ACCOUNT_` 开头
 ```
 
 ### 通知配置
@@ -358,7 +375,7 @@ Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，�
 账号凭据失效：
 
 > **注意**：<br>
-> session 过期或被服务端注销时，账号的 `status` 为 `credential_expired`。它仍属于失败（计入 `failed_count`、`failed_accounts`），只是单独分组以便给出「重新获取 cookie」的处置指引。
+> 登录会话或访问令牌过期、被服务端注销时，账号的 `status` 为 `credential_expired`。它仍属于失败（计入 `failed_count`、`failed_accounts`），只是单独分组以便给出「重新登录」的处置指引。
 > 当**所有**账号（≥2 个）都因凭据失效而未签到时，会改为推送一条聚合告警，不再逐账号重复同一条错误。
 
 - `credential_expired_accounts`: 因凭据失效未能签到的账号列表

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import sys
@@ -48,6 +49,16 @@ class Application:
 		self.notification_kit = NotificationKit()
 		self.github_reporter = GitHubReporter(self.privacy_handler)
 		self.has_prefix_account_configs = False
+
+	@staticmethod
+	def _get_account_delay_seconds() -> int:
+		"""读取账号间隔配置；未配置或非法时按 0 处理，避免测试与本地运行无谓等待。"""
+		value = os.getenv(CheckinService.Config.Env.ACCOUNT_DELAY_SECONDS, '0')
+		try:
+			return max(0, int(value))
+		except (TypeError, ValueError):
+			logger.warning(f'ACCOUNT_DELAY_SECONDS 配置无效（{value!r}），按 0 处理')
+			return 0
 
 	def _build_timestamp(self) -> tuple[str, str]:
 		"""
@@ -343,9 +354,17 @@ class Application:
 				)
 				account_results.append(account_result)
 
+			# 账号之间留出间隔，降低触发阿里云 ESA 频率控制（RuleID 21888958）的概率。
+			# WAF 已限流时后续账号不会发请求，无需继续等待。
+			if i < total_count - 1 and not self.checkin_service.waf_blocked:
+				account_delay = self._get_account_delay_seconds()
+				if account_delay > 0:
+					logger.info(f'等待 {account_delay} 秒后处理下一个账号（规避 WAF 频率控制）')
+					await asyncio.sleep(account_delay)
+
 		credentials_export_succeeded = self._export_refreshed_accounts(accounts)
 
-		# 全部账号都因凭据失效而未签到：这是一次系统性事件（session 满 30 天过期，
+		# 全部账号都因凭据失效而未签到：这是一次系统性事件（登录会话到期，
 		# 或服务端统一注销），逐账号重复同一条错误没有信息量，聚合成一条可执行告警。
 		all_credentials_expired = (
 			total_count >= self.MIN_ACCOUNTS_FOR_CREDENTIAL_AGGREGATION
@@ -568,9 +587,9 @@ class Application:
 			f'服务：anyrouter.top\n'
 			f'影响：{affected_count}/{total_count} 个账号本次全部认证失败\n'
 			f'原因：{detail or CheckinService.Config.Authentication.ACTION_HINT}\n\n'
-			f'全部账号在同一次运行中失效，通常是 session 到期或被服务端统一注销，'
+			f'全部账号在同一次运行中失效，通常是登录会话到期或被服务端统一注销，'
 			f'而不是某个账号单独出了问题。\n'
-			f'处置：重新登录 anyrouter.top 获取新的 session cookie 并更新配置；'
+			f'处置：重新登录 anyrouter.top 获取新的访问令牌/登录 cookie 并更新配置；'
 			f'或为账号补充 username/password，后续失效时可自动刷新。'
 		)
 
@@ -683,12 +702,14 @@ class Application:
 				logger.error(f'账号 {i + 1} 配置格式不正确，已忽略')
 				continue
 
-			# 允许已有 session/api_user，或可用于自动刷新的 username/password。
-			has_session_credentials = bool(account.get('cookies') and account.get('api_user'))
+			# 允许已有访问令牌/登录 cookie，或可用于自动刷新的 username/password。
+			has_stored_credentials = bool(
+				(account.get('access_token') or account.get('cookies')) and account.get('api_user')
+			)
 			has_login_credentials = bool(account.get('username') and account.get('password'))
-			if not has_session_credentials and not has_login_credentials:
+			if not has_stored_credentials and not has_login_credentials:
 				account_name = account.get('name', f'账号 {i + 1}')
-				logger.error(f'"{account_name}" 需要 cookies/api_user 或 username/password，已忽略')
+				logger.error(f'"{account_name}" 需要 access_token/cookies + api_user 或 username/password，已忽略')
 				continue
 
 			# name 字段为空字符串
@@ -799,18 +820,19 @@ class Application:
 		"""
 		生成账号的唯一标识
 
-		基于 name + cookies + api_user 生成
+		基于 name + cookies + api_user + access_token 生成
 		"""
 		name = account.get('name', '')
 		cookies = account.get('cookies', '')
 		api_user = account.get('api_user', '')
 		username = account.get('username', '')
+		access_token = account.get('access_token', '')
 
 		# cookies 可能是字典，需要序列化为字符串
 		if isinstance(cookies, dict):
 			cookies = json.dumps(cookies, sort_keys=True)
 
-		return f'{name}|{cookies}|{api_user}|{username}'
+		return f'{name}|{cookies}|{api_user}|{username}|{access_token}'
 
 	def _print_account_config_guide(self):
 		"""打印账号配置指南"""
@@ -838,13 +860,14 @@ class Application:
 			f'   例如：{CheckinService.Config.Env.ACCOUNT_PREFIX}ALICE',
 			'{',
 			'  "name": "Alice",',
-			'  "cookies": "cookie1=value1; cookie2=value2",',
+			'  "cookies": {"new_api_has_session": "登录会话 cookie"},',
+			'  "access_token": "访问令牌（可选）",',
 			'  "api_user": "your_api_user"',
 			'}',
 			'',
 			'💡 提示：',
 			'- 两种方式可以同时使用，账号会自动合并',
 			'- name 字段为账号显示名称（可选）',
-			'- 可配置 cookies/api_user 直接签到',
+			'- 可配置 access_token/cookies + api_user 直接签到',
 			'- 或配置 username/password，在凭据缺失或失效时自动刷新',
 		])  # fmt: skip

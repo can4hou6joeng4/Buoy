@@ -127,8 +127,10 @@ class GitHubReporter:
 				lines.append(f'- **受影响账号**：{", ".join(acc.name for acc in credential_accounts)}')
 				lines.append('')
 				if all_credentials_expired:
-					lines.append('> 全部账号同时失效，通常是 session 到期或被服务端统一注销。')
-				lines.append('> 处置：重新登录获取 session cookie 并更新配置，或补充 username/password 以自动刷新。')
+					lines.append('> 全部账号同时失效，通常是登录会话到期或被服务端统一注销。')
+				lines.append(
+					'> 处置：重新登录获取新的访问令牌/登录 cookie 并更新配置，或补充 username/password 以自动刷新。'
+				)
 				lines.append('')
 
 			# 成功账号表格

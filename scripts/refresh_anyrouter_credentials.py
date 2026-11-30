@@ -16,10 +16,19 @@ from playwright.async_api import async_playwright
 
 BASE_URL = 'https://anyrouter.top'
 LOGIN_PAGE_URL = f'{BASE_URL}/login'
+PROFILE_URL = f'{BASE_URL}/profile'
 LOGIN_API_URL = f'{BASE_URL}/api/user/login'
 USER_INFO_URL = f'{BASE_URL}/api/user/self'
 DEFAULT_OUTPUT = Path('anyrouter-refreshed-accounts.json')
 WAF_COOKIE_NAMES = ('acw_tc', 'cdn_sec_tc', 'acw_sc__v2')
+WAF_BLOCK_MARKERS = (
+	'denied by',
+	'http_ratelimit',
+	'ruleid',
+	'performance & security by',
+	'edge-security-acceleration',
+	'sorry, you have been blocked',
+)
 USER_AGENT = (
 	'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36'
 )
@@ -99,20 +108,46 @@ def write_accounts_securely(path: Path, accounts: list[dict[str, Any]]) -> None:
 		raise
 
 
-def build_headers(api_user: str | None = None, *, login: bool = False) -> dict[str, str]:
+def build_headers(access_token: str | None = None, *, login: bool = False) -> dict[str, str]:
 	"""构造浏览器已验证的 AnyRouter 同源请求头。"""
 	headers = {
 		'User-Agent': USER_AGENT,
 		'Accept': 'application/json, text/plain, */*',
 		'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
 		'Origin': BASE_URL,
-		'Referer': LOGIN_PAGE_URL if login else f'{BASE_URL}/console',
+		'Referer': LOGIN_PAGE_URL if login else PROFILE_URL,
 	}
 	if login:
 		headers['Content-Type'] = 'application/json'
-	if api_user:
-		headers['new-api-user'] = api_user
+	if access_token:
+		headers['Authorization'] = f'Bearer {access_token}'
 	return headers
+
+
+def is_waf_block_response(response: httpx.Response) -> bool:
+	"""识别阿里云 ESA 频率控制页面，避免把它误判为账号密码错误。"""
+	if response.status_code == 429:
+		return True
+	text = response.text.lower()
+	return any(marker in text for marker in WAF_BLOCK_MARKERS)
+
+
+def parse_auth_bundle(payload: dict[str, Any]) -> dict[str, Any]:
+	"""从登录响应中提取新版 Bearer 凭据。"""
+	data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+	token = data.get('access_token')
+	user = data.get('user') if isinstance(data.get('user'), dict) else {}
+	api_user = user.get('id') or data.get('id')
+
+	if not isinstance(token, str) or not token.strip() or api_user is None:
+		raise CredentialRefreshError('登录响应缺少访问令牌或用户 ID')
+
+	return {
+		'access_token': token.strip(),
+		'access_expires_at': data.get('access_expires_at'),
+		'api_user': str(api_user).strip(),
+		'user': user,
+	}
 
 
 async def acquire_waf_cookies() -> dict[str, str]:
@@ -151,6 +186,8 @@ async def refresh_account(
 			headers=build_headers(login=True),
 			json={'username': account['username'], 'password': account['password']},
 		)
+		if is_waf_block_response(response):
+			raise CredentialRefreshError(f'账号 {index} 触发 WAF 频率限制（HTTP {response.status_code}），请稍后重试')
 		if response.status_code != 200:
 			raise CredentialRefreshError(f'账号 {index} 登录接口返回 HTTP {response.status_code}')
 		try:
@@ -161,13 +198,23 @@ async def refresh_account(
 			message = str(login_payload.get('message', '登录失败')).replace('\n', ' ')[:120]
 			raise CredentialRefreshError(f'账号 {index} 登录失败：{message}')
 
-		login_data = login_payload.get('data') if isinstance(login_payload.get('data'), dict) else {}
-		api_user = str(login_data.get('id', '')).strip()
-		session = next((cookie.value for cookie in client.cookies.jar if cookie.name == 'session'), '')
-		if not api_user or not session:
-			raise CredentialRefreshError(f'账号 {index} 登录响应缺少 session 或用户 ID')
+		try:
+			bundle = parse_auth_bundle(login_payload)
+		except CredentialRefreshError as exc:
+			raise CredentialRefreshError(f'账号 {index} {exc}') from exc
 
-		self_response = await client.get(USER_INFO_URL, headers=build_headers(api_user))
+		session = next(
+			(cookie.value for cookie in client.cookies.jar if cookie.name == 'new_api_has_session'),
+			'',
+		)
+		if not session:
+			raise CredentialRefreshError(f'账号 {index} 登录响应缺少 new_api_has_session cookie')
+
+		self_response = await client.get(USER_INFO_URL, headers=build_headers(bundle['access_token']))
+		if is_waf_block_response(self_response):
+			raise CredentialRefreshError(
+				f'账号 {index} 凭据验证触发 WAF 频率限制（HTTP {self_response.status_code}），请稍后重试'
+			)
 		if self_response.status_code != 200:
 			raise CredentialRefreshError(f'账号 {index} 凭据验证返回 HTTP {self_response.status_code}')
 		try:
@@ -178,13 +225,17 @@ async def refresh_account(
 			raise CredentialRefreshError(f'账号 {index} 凭据验证失败')
 
 		user_data = self_payload['data']
-		return {
+		updated_account = {
 			'name': select_account_name(user_data, str(account['username'])),
 			'username': account['username'],
 			'password': account['password'],
-			'cookies': {'session': session},
-			'api_user': api_user,
+			'cookies': {'new_api_has_session': session},
+			'api_user': bundle['api_user'],
+			'access_token': bundle['access_token'],
 		}
+		if bundle.get('access_expires_at') is not None:
+			updated_account['access_expires_at'] = bundle['access_expires_at']
+		return updated_account
 
 
 async def refresh_accounts(

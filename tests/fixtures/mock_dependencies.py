@@ -144,7 +144,7 @@ class MockHttpClient:
 		"""成功的 POST 请求处理器"""
 		return MockHttpClient.build_response(
 			status=200,
-			json_data={'ret': 1, 'msg': '签到成功'},
+			json_data={'success': True, 'data': {'quota_awarded': 500000}},
 		)
 
 
@@ -198,5 +198,5 @@ class HttpRequestTracker:
 		self.checkin_count += 1
 		return MockHttpClient.build_response(
 			status=200,
-			json_data={'ret': 1, 'msg': '签到成功'},
+			json_data={'success': True, 'data': {'quota_awarded': 500000}},
 		)

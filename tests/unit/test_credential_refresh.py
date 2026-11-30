@@ -1,6 +1,7 @@
 import json
 import os
 import stat
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -53,12 +54,22 @@ async def test_expired_session_refreshes_credentials_and_continues_checkin():
 
 	async def post_handler(*args, **kwargs):
 		if kwargs['url'] == service.Config.URLs.AUTH_LOGIN:
-			client.cookies.set('session', 'refreshed-session')
+			client.cookies.set('new_api_has_session', 'refreshed-session')
 			return MockHttpClient.build_response(
 				status=200,
-				json_data={'success': True, 'data': {'id': 12345}},
+				json_data={
+					'success': True,
+					'data': {
+						'access_token': 'new-access-token',
+						'access_expires_at': int(time.time()) + 900,
+						'user': {'id': 12345, 'username': 'test-user'},
+					},
+				},
 			)
-		return MockHttpClient.build_response(status=200, json_data={'success': True})
+		return MockHttpClient.build_response(
+			status=200,
+			json_data={'success': True, 'data': {'quota_awarded': 500000}},
+		)
 
 	client = build_client(get_handler, post_handler)
 	with patch.object(service, '_get_waf_cookies_with_playwright', new=AsyncMock(return_value={'acw_tc': 'waf'})):
@@ -67,21 +78,27 @@ async def test_expired_session_refreshes_credentials_and_continues_checkin():
 
 	assert success is True
 	assert user_info is not None and user_info['success'] is True
+	assert user_info['checkin_awarded'] == 500000
 	assert fault is None
 	assert get_count == 2
 	assert service.refreshed_credentials_count == 1
 	assert service.updated_accounts_count == 1
 	assert account['api_user'] == '12345'
-	assert account['cookies'] == {'session': 'refreshed-session'}
+	assert account['access_token'] == 'new-access-token'
+	assert account['cookies'] == {'new_api_has_session': 'refreshed-session'}
 	assert account['name'] == '服务端名称'
 	assert user_info['account_name'] == '服务端名称'
 	assert 'password' not in user_info
-	assert client.cookies.get('session') == 'refreshed-session'
+	assert client.cookies.get('new_api_has_session') == 'refreshed-session'
 	login_call = next(
 		call for call in client.post.await_args_list if call.kwargs['url'] == service.Config.URLs.AUTH_LOGIN
 	)
 	assert login_call.kwargs['params'] == {'turnstile': ''}
 	assert set(login_call.kwargs['json']) == {'username', 'password'}
+	checkin_call = next(
+		call for call in client.post.await_args_list if call.kwargs['url'] == service.Config.URLs.CHECKIN
+	)
+	assert checkin_call.kwargs['headers']['Authorization'] == 'Bearer new-access-token'
 
 
 @pytest.mark.asyncio
@@ -129,7 +146,7 @@ async def test_authentication_failure_without_password_keeps_existing_failure():
 
 
 @pytest.mark.asyncio
-async def test_login_response_requires_session_and_user_id():
+async def test_login_response_requires_access_token_and_user_id():
 	service = CheckinService()
 	account = {'username': 'test-user', 'password': 'test-password'}
 	client = build_client(
@@ -142,9 +159,10 @@ async def test_login_response_requires_session_and_user_id():
 		),
 	)
 
-	error = await service._refresh_account_credentials(client, account)
+	error, fault = await service._refresh_account_credentials(client, account)
 
-	assert error == '自动刷新账号凭据失败：登录响应缺少 session 或用户 ID'
+	assert error == '自动刷新账号凭据失败：登录响应缺少访问令牌或用户 ID'
+	assert fault is None
 	assert 'cookies' not in account
 	assert service.refreshed_credentials_count == 0
 

@@ -1,7 +1,9 @@
 import asyncio
 import json
 import os
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -22,10 +24,12 @@ class CheckinService:
 
 			BASE = 'https://anyrouter.top'
 			LOGIN = f'{BASE}/login'
+			PROFILE = f'{BASE}/profile'
 			API_BASE = f'{BASE}/api'
 			AUTH_LOGIN = f'{API_BASE}/user/login'
+			AUTH_REFRESH = f'{API_BASE}/user/auth/refresh'
 			USER_INFO = f'{API_BASE}/user/self'
-			CHECKIN = f'{API_BASE}/user/sign_in'
+			CHECKIN = f'{API_BASE}/user/checkin'
 			CONSOLE = f'{BASE}/console'
 
 		class Env:
@@ -39,6 +43,7 @@ class CheckinService:
 			ACTIONS_RUNNER_DEBUG = 'ACTIONS_RUNNER_DEBUG'
 			GITHUB_STEP_SUMMARY = 'GITHUB_STEP_SUMMARY'
 			REFRESHED_ACCOUNTS_FILE = 'ANYROUTER_REFRESHED_ACCOUNTS_FILE'
+			ACCOUNT_DELAY_SECONDS = 'ACCOUNT_DELAY_SECONDS'
 			CI = 'CI'
 			GITHUB_ACTIONS = 'GITHUB_ACTIONS'
 
@@ -70,6 +75,31 @@ class CheckinService:
 			"""WAF 配置"""
 
 			COOKIE_NAMES = ['acw_tc', 'cdn_sec_tc', 'acw_sc__v2']
+
+			# 阿里云 ESA 频率控制页面特征。命中后必须停止后续请求，
+			# 继续重试只会延长封禁，且不能据此判定账号凭据失效。
+			BLOCK_MARKERS = (
+				'denied by',
+				'http_ratelimit',
+				'ruleid',
+				'performance & security by',
+				'edge-security-acceleration',
+				'sorry, you have been blocked',
+			)
+
+		class Checkin:
+			"""签到响应识别配置"""
+
+			# 重复签到时服务端仍会返回业务错误，但这一天已经签到成功，
+			# 对自动化而言应视为幂等成功，而不是账号失败。
+			ALREADY_CHECKED_IN_MARKERS = (
+				'今日已签到',
+				'今天已签到',
+				'已经签到',
+				'已签到',
+				'already checked',
+				'already signed',
+			)
 
 		class Retry:
 			"""瞬时故障重试配置"""
@@ -120,8 +150,8 @@ class CheckinService:
 			)
 
 			# 凭据失效后需要执行的动作。裸 `HTTP 401` 不告诉任何人下一步该做什么，
-			# 通知和 summary 里必须带上这句，才能从"签到失败"直接指向"去换 cookie"。
-			ACTION_HINT = '需重新获取 session cookie，或为账号配置 username/password 自动刷新'
+			# 通知和 summary 里必须带上这句，才能从"签到失败"直接指向"重新登录"。
+			ACTION_HINT = '需重新登录 anyrouter.top 获取新的访问令牌/登录 cookie，或为账号配置 username/password 自动刷新'
 
 			# 判定为凭据失效的稳定原因，供上层聚合告警使用
 			FAILURE_REASONS = ('authentication_failed', 'credential_refresh_failed')
@@ -150,6 +180,8 @@ class CheckinService:
 		self.refreshed_credentials_count = 0
 		self.updated_accounts_count = 0
 		self._updated_account_ids: set[int] = set()
+		self._waf_cookies_cache: dict[str, str] | None = None
+		self._waf_blocked = False
 
 	def _mark_account_updated(self, account_info: dict[str, Any]) -> None:
 		"""同一账号在一次运行内可能同时更新凭据和名称，只计数一次。"""
@@ -158,6 +190,11 @@ class CheckinService:
 			return
 		self._updated_account_ids.add(account_identity)
 		self.updated_accounts_count += 1
+
+	@property
+	def waf_blocked(self) -> bool:
+		"""本次运行是否已触发 WAF 限流（后续账号应跳过网络请求）。"""
+		return self._waf_blocked
 
 	async def check_infrastructure(
 		self,
@@ -292,12 +329,19 @@ class CheckinService:
 		account_name = privacy_handler.get_safe_account_name(account_info, account_index)
 		logger.processing(f'开始处理 {account_name}')
 
-		api_user = str(account_info.get('api_user', ''))
+		if self._waf_blocked:
+			fault = self._build_waf_fault()
+			logger.warning('WAF 已限流，跳过该账号以避免延长封禁', account_name=account_name)
+			return False, None, fault
+
 		user_cookies = self._parse_cookies(account_info.get('cookies', {}))
 		has_login_credentials = bool(account_info.get('username') and account_info.get('password'))
+		has_refresh_cookie = bool(user_cookies.get('new_api_has_session'))
+		access_token = self._get_valid_access_token(account_info)
+		has_stored_auth = bool(access_token or user_cookies)
 
-		if (not api_user or not user_cookies) and not has_login_credentials:
-			logger.error('缺少有效的 session/api_user，且未配置 username/password', account_name=account_name)
+		if not has_stored_auth and not has_login_credentials and not has_refresh_cookie:
+			logger.error('缺少有效的访问令牌/登录 cookie，且未配置 username/password', account_name=account_name)
 			return False, None, None
 
 		# 步骤1：获取 WAF cookies
@@ -312,10 +356,14 @@ class CheckinService:
 				# 合并 WAF cookies 和仍可能有效的用户 cookies
 				all_cookies = {**waf_cookies, **user_cookies}
 				client.cookies.update(all_cookies)
+				# 旧 session cookie 已失效，避免与新会话/Bearer 同时发送
+				self._purge_stale_cookies(client)
 
-				headers = self._build_api_headers(api_user)
+				headers = self._build_api_headers(access_token)
 				user_info = None
-				needs_refresh = not api_user or not user_cookies
+				# 访问令牌缺失/过期但持有 HttpOnly 登录会话时，直接静默刷新，
+				# 省掉一次注定 401 的请求，减少触发 WAF 频率控制的机会。
+				needs_refresh = not has_stored_auth or (not access_token and has_refresh_cookie)
 
 				if not needs_refresh:
 					user_info = await self._get_user_info(
@@ -323,10 +371,12 @@ class CheckinService:
 						headers=headers,
 						privacy_handler=privacy_handler,
 					)
+					if user_info.get('reason') == 'waf_rate_limited':
+						return False, None, self._build_waf_fault()
 					needs_refresh = user_info.get('reason') == 'authentication_failed'
 
 				if needs_refresh:
-					if not has_login_credentials:
+					if not has_login_credentials and not has_refresh_cookie:
 						logger.warning(
 							(user_info or {}).get('error') or self._build_credential_error('凭据缺失'),
 							account_name=account_name,
@@ -334,10 +384,12 @@ class CheckinService:
 						return False, user_info, None
 
 					logger.warning('检测到账号凭据缺失或已失效，尝试自动刷新', account_name=account_name)
-					refresh_error = await self._refresh_account_credentials(
+					refresh_error, refresh_fault = await self._refresh_account_credentials(
 						client=client,
 						account_info=account_info,
 					)
+					if refresh_fault:
+						return False, user_info, refresh_fault
 					if refresh_error:
 						logger.error(refresh_error, account_name=account_name)
 						return (
@@ -346,13 +398,17 @@ class CheckinService:
 							None,
 						)
 
-					api_user = str(account_info['api_user'])
-					headers = self._build_api_headers(api_user)
+					access_token = self._get_valid_access_token(account_info)
+					# 登录响应可能只覆盖部分 cookie，旧 session 仍留在当前 client 中
+					self._purge_stale_cookies(client)
+					headers = self._build_api_headers(access_token)
 					user_info = await self._get_user_info(
 						client=client,
 						headers=headers,
 						privacy_handler=privacy_handler,
 					)
+					if user_info.get('reason') == 'waf_rate_limited':
+						return False, None, self._build_waf_fault()
 
 				if user_info and user_info.get('success'):
 					resolved_name = user_info.get('account_name')
@@ -371,11 +427,11 @@ class CheckinService:
 					account_name=account_name,
 				)
 
-				# 更新签到请求头
+				# 新版签到接口无请求体，仅在同源请求头基础上携带 Bearer 令牌
 				checkin_headers = headers.copy()
 				checkin_headers.update({
-					'Content-Type': 'application/json',
-					'X-Requested-With': 'XMLHttpRequest'
+					'X-Requested-With': 'XMLHttpRequest',
+					'Referer': self.Config.URLs.PROFILE,
 				})  # fmt: skip
 
 				response = await self._post_checkin_with_retry(
@@ -389,6 +445,12 @@ class CheckinService:
 					tag='响应',
 					account_name=account_name,
 				)
+
+				# WAF 频率控制返回 HTML 403，与账号凭据无关，且必须停止后续请求
+				if self._is_waf_block_response(response):
+					fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, user_info, fault
 
 				# 签到接口 5xx 属于服务端故障，与账号凭据无关
 				if response.status_code >= 500:
@@ -407,31 +469,22 @@ class CheckinService:
 				# 处理响应结果
 				try:
 					result = response.json()
-					if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-						logger.success('签到成功!', account_name)
-						return True, user_info, None
-
-					# 签到失败
-					error_msg = str(result.get('msg', result.get('message', '未知错误')))
-
-					# 响应体透传了服务端数据库/网关错误，归类为上游故障
-					fault = self._detect_upstream_fault(error_msg)
-					if fault:
-						logger.warning(f'上游服务故障 - {error_msg}', account_name=account_name)
+				except json.JSONDecodeError:
+					if self._is_waf_block_response(response):
+						fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
 						return False, user_info, fault
 
-					logger.error(f'签到失败 - {error_msg}', account_name)
-					return False, user_info, None
-
-				except json.JSONDecodeError:
 					# 如果不是 JSON 响应，检查是否包含成功标识
-					if 'success' in response.text.lower():
+					if 'success' in self._read_response_text(response).lower():
 						logger.success('签到成功!', account_name)
 						return True, user_info, None
 
 					# 签到失败
 					logger.error('签到失败 - 无效响应格式', account_name)
 					return False, user_info, None
+
+				return self._handle_checkin_result(result, user_info, account_name)
 
 			except Exception as e:
 				logger.error(
@@ -441,8 +494,57 @@ class CheckinService:
 				)
 				return False, None, None
 
-	def _build_api_headers(self, api_user: str = '') -> dict[str, str]:
-		"""构造 AnyRouter 同源 API 请求头。"""
+	def _handle_checkin_result(
+		self,
+		result: Any,
+		user_info: dict[str, Any] | None,
+		account_name: str,
+	) -> tuple[bool, dict[str, Any] | None, UpstreamFault | None]:
+		"""解析新版 `/api/user/checkin` 响应，并区分成功、幂等重复与上游故障。"""
+		if not isinstance(result, dict):
+			logger.error('签到失败 - 响应格式异常', account_name)
+			return False, user_info, None
+
+		if result.get('success') is True or result.get('ret') == 1 or result.get('code') == 0:
+			awarded = self._extract_awarded_quota(result)
+			if awarded is not None:
+				if user_info is not None:
+					user_info['checkin_awarded'] = awarded
+				logger.success(f'签到成功，获得额度 ${awarded / 500000:.2f}', account_name)
+			else:
+				logger.success('签到成功!', account_name)
+			return True, user_info, None
+
+		error_msg = str(result.get('message') or result.get('msg') or '未知错误')
+
+		# 重复签到说明当天额度已经到账，自动化应幂等成功
+		lowered = error_msg.lower()
+		if any(marker in lowered for marker in self.Config.Checkin.ALREADY_CHECKED_IN_MARKERS):
+			logger.info(f'今日已签到，按成功处理 - {error_msg}', account_name)
+			return True, user_info, None
+
+		# 响应体透传了服务端数据库/网关错误，归类为上游故障
+		fault = self._detect_upstream_fault(error_msg)
+		if fault:
+			logger.warning(f'上游服务故障 - {error_msg}', account_name=account_name)
+			return False, user_info, fault
+
+		logger.error(f'签到失败 - {error_msg}', account_name)
+		return False, user_info, None
+
+	@staticmethod
+	def _extract_awarded_quota(result: dict[str, Any]) -> float | None:
+		"""从签到成功响应中提取本次奖励额度。"""
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return None
+		value = data.get('quota_awarded')
+		if isinstance(value, bool) or not isinstance(value, (int, float)):
+			return None
+		return float(value)
+
+	def _build_api_headers(self, access_token: str = '') -> dict[str, str]:
+		"""构造 AnyRouter 同源 API 请求头，使用新版 Bearer 鉴权。"""
 		headers = {
 			'User-Agent': ' '.join(self.Config.Browser.USER_AGENT_PARTS),
 			'Referer': self.Config.URLs.CONSOLE,
@@ -455,29 +557,134 @@ class CheckinService:
 			'Sec-Fetch-Mode': 'cors',
 			'Sec-Fetch-Site': 'same-origin',
 		}
-		if api_user:
-			headers['new-api-user'] = api_user
+		if access_token:
+			headers['Authorization'] = f'Bearer {access_token}'
 		return headers
+
+	def _get_valid_access_token(self, account_info: dict[str, Any]) -> str:
+		"""返回尚未过期的访问令牌；缺少到期时间时先按可用处理，401 后再刷新。"""
+		token = account_info.get('access_token')
+		if not isinstance(token, str) or not token.strip():
+			return ''
+
+		expires_at = self._parse_timestamp(account_info.get('access_expires_at'))
+		if expires_at is not None and expires_at <= time.time() + 60:
+			return ''
+
+		return token.strip()
+
+	@staticmethod
+	def _parse_timestamp(value: Any) -> float | None:
+		"""兼容 epoch 秒与 ISO 8601 两种到期时间格式。"""
+		if isinstance(value, bool):
+			return None
+		if isinstance(value, (int, float)):
+			return float(value)
+		if not isinstance(value, str) or not value.strip():
+			return None
+
+		text = value.strip()
+		try:
+			return float(text)
+		except ValueError:
+			pass
+
+		try:
+			return datetime.fromisoformat(text.replace('Z', '+00:00')).timestamp()
+		except ValueError:
+			return None
+
+	@staticmethod
+	def _read_response_text(response: Any) -> str:
+		"""安全读取响应文本，兼容测试中的 Mock 响应。"""
+		text = getattr(response, 'text', '')
+		return text if isinstance(text, str) else ''
+
+	def _is_waf_block_response(self, response: Any) -> bool:
+		"""识别阿里云 ESA 的限流页面；这类 403/200 HTML 不是账号凭据失效。"""
+		status = getattr(response, 'status_code', None)
+		if status == 429:
+			return True
+
+		lowered = self._read_response_text(response).lower()
+		return any(marker in lowered for marker in self.Config.WAF.BLOCK_MARKERS)
+
+	@classmethod
+	def _looks_like_html_response(cls, response: Any) -> bool:
+		"""识别非 JSON 的 HTML 页面；登录页/挑战页通常意味着请求未到达业务接口。"""
+		text = cls._read_response_text(response).lstrip().lower()
+		return text.startswith('<!doctype html') or text.startswith('<html') or '<html' in text[:500]
+
+	def _mark_waf_blocked(self, detail: str = 'HTTP 403') -> UpstreamFault:
+		"""记录 WAF 限流并生成上游故障，后续账号不再发起请求。"""
+		self._waf_blocked = True
+		self._waf_cookies_cache = None
+		return self._build_waf_fault(detail)
+
+	def _build_waf_fault(self, detail: str = 'HTTP 403') -> UpstreamFault:
+		"""构造 WAF 限流的上游故障描述。"""
+		return self.UpstreamFault(
+			reason='waf_rate_limited',
+			message=f'AnyRouter WAF 频率限制（{detail}）：已暂停本次运行的后续请求，避免延长封禁',
+		)
+
+	@staticmethod
+	def _get_cookie_value(client: Any, name: str) -> str:
+		"""从 httpx CookieJar 中读取指定 cookie，忽略 Mock 与非字符串值。"""
+		cookies = getattr(client, 'cookies', None)
+		if cookies is None:
+			return ''
+
+		try:
+			value = cookies.get(name)
+		except Exception:
+			value = None
+		if isinstance(value, str) and value:
+			return value
+
+		jar = getattr(cookies, 'jar', None)
+		if jar is None:
+			return ''
+		try:
+			for cookie in jar:
+				if getattr(cookie, 'name', None) == name:
+					cookie_value = getattr(cookie, 'value', '')
+					if isinstance(cookie_value, str):
+						return cookie_value
+		except TypeError:
+			pass
+		return ''
 
 	async def _refresh_account_credentials(
 		self,
 		client: httpx.AsyncClient,
 		account_info: dict[str, Any],
-	) -> str | None:
-		"""使用长期登录凭据刷新 session 和 API 用户标识；成功时原地更新账号。"""
+	) -> tuple[str | None, UpstreamFault | None]:
+		"""刷新访问令牌（优先静默刷新，失败后回退账号密码登录）；成功时原地更新账号。"""
+		bundle, refresh_error, refresh_fault = await self._refresh_access_token(client)
+		if refresh_fault:
+			return None, refresh_fault
+		if bundle:
+			self._apply_auth_bundle(account_info, bundle)
+			self.refreshed_credentials_count += 1
+			self._mark_account_updated(account_info)
+			logger.success('账号访问令牌已自动刷新')
+			return None, None
+
 		username = account_info.get('username')
 		password = account_info.get('password')
 		if not username or not password:
-			return '未配置 username/password，无法自动刷新账号凭据'
+			detail = f'（{refresh_error}）' if refresh_error else ''
+			return f'未配置 username/password，无法自动刷新账号凭据{detail}', None
+
+		if refresh_error:
+			logger.info(f'静默刷新不可用（{refresh_error}），改用账号密码登录', tag='凭据')
 
 		login_headers = self._build_api_headers()
 		login_headers.update({
 			'Referer': self.Config.URLs.LOGIN,
 			'Content-Type': 'application/json',
-		})
-		for cookie in list(client.cookies.jar):
-			if cookie.name == 'session':
-				client.cookies.jar.clear(cookie.domain, cookie.path, cookie.name)
+		})  # fmt: skip
 
 		try:
 			response = await client.post(
@@ -487,39 +694,163 @@ class CheckinService:
 				json={'username': username, 'password': password},
 				timeout=30,
 			)
-		except httpx.TimeoutException:
-			return '自动刷新账号凭据失败：登录请求超时'
-		except httpx.RequestError:
-			return '自动刷新账号凭据失败：登录网络错误'
+		except httpx.TimeoutException as exc:
+			return f'自动刷新账号凭据失败：登录请求超时（{type(exc).__name__}）', None
+		except httpx.RequestError as exc:
+			return f'自动刷新账号凭据失败：登录网络错误（{type(exc).__name__}）', None
+
+		if self._is_waf_block_response(response):
+			return None, self._mark_waf_blocked(f'HTTP {response.status_code}')
 
 		if response.status_code != 200:
-			return f'自动刷新账号凭据失败：登录接口返回 HTTP {response.status_code}'
+			return f'自动刷新账号凭据失败：登录接口返回 HTTP {response.status_code}', None
 
 		try:
 			result = response.json()
 		except json.JSONDecodeError:
-			return '自动刷新账号凭据失败：登录接口未返回有效 JSON，可能被 WAF 拒绝'
+			if self._looks_like_html_response(response):
+				return None, self._mark_waf_blocked(f'HTTP {response.status_code} 非 JSON 页面')
+			return '自动刷新账号凭据失败：登录接口未返回有效 JSON', None
 
 		if not result.get('success'):
 			message = str(result.get('message', '账号或密码错误'))
-			return f'自动刷新账号凭据失败：{message}'
+			return f'自动刷新账号凭据失败：{message}', None
 
-		user_data = result.get('data')
-		api_user = str(user_data.get('id', '')) if isinstance(user_data, dict) else ''
-		try:
-			session = client.cookies.get('session')
-		except httpx.CookieConflict:
-			session = next((cookie.value for cookie in client.cookies.jar if cookie.name == 'session'), None)
+		bundle = self._parse_auth_bundle(result)
+		if not bundle:
+			return '自动刷新账号凭据失败：登录响应缺少访问令牌或用户 ID', None
 
-		if not api_user or not session:
-			return '自动刷新账号凭据失败：登录响应缺少 session 或用户 ID'
+		session_cookie = self._get_cookie_value(client, 'new_api_has_session')
+		if session_cookie:
+			bundle['session_cookie'] = session_cookie
+		else:
+			logger.warning(
+				'登录响应未签发 new_api_has_session cookie，下次运行将回退到账号密码登录',
+				tag='凭据',
+			)
 
-		account_info['api_user'] = api_user
-		account_info['cookies'] = {'session': session}
+		self._apply_auth_bundle(account_info, bundle)
 		self.refreshed_credentials_count += 1
 		self._mark_account_updated(account_info)
 		logger.success('账号凭据已自动刷新')
-		return None
+		return None, None
+
+	async def _refresh_access_token(
+		self,
+		client: httpx.AsyncClient,
+	) -> tuple[dict[str, Any] | None, str | None, UpstreamFault | None]:
+		"""使用 HttpOnly 登录会话静默换取新的访问令牌。"""
+		if not self._get_cookie_value(client, 'new_api_has_session'):
+			return None, None, None
+
+		headers = self._build_api_headers()
+		headers.update({
+			'Referer': self.Config.URLs.PROFILE,
+			'X-Requested-With': 'XMLHttpRequest',
+		})  # fmt: skip
+
+		try:
+			response = await client.post(
+				url=self.Config.URLs.AUTH_REFRESH,
+				headers=headers,
+				timeout=30,
+			)
+		except httpx.TimeoutException as exc:
+			return None, f'静默刷新超时（{type(exc).__name__}）', None
+		except httpx.RequestError as exc:
+			return None, f'静默刷新网络错误（{type(exc).__name__}）', None
+
+		if self._is_waf_block_response(response):
+			return None, None, self._mark_waf_blocked(f'HTTP {response.status_code}')
+
+		if response.status_code in (401, 403):
+			return None, '登录会话已失效', None
+		if response.status_code != 200:
+			return None, f'静默刷新返回 HTTP {response.status_code}', None
+
+		try:
+			result = response.json()
+		except json.JSONDecodeError:
+			if self._looks_like_html_response(response):
+				return None, None, self._mark_waf_blocked(f'HTTP {response.status_code} 非 JSON 页面')
+			return None, '静默刷新未返回有效 JSON', None
+
+		if not result.get('success'):
+			message = str(result.get('message', '访问令牌刷新失败'))
+			return None, message, None
+
+		bundle = self._parse_auth_bundle(result)
+		if not bundle:
+			return None, '静默刷新响应缺少访问令牌或用户 ID', None
+
+		session_cookie = self._get_cookie_value(client, 'new_api_has_session')
+		if session_cookie:
+			bundle['session_cookie'] = session_cookie
+		return bundle, None, None
+
+	def _parse_auth_bundle(self, result: Any) -> dict[str, Any] | None:
+		"""解析登录/刷新接口返回的 auth bundle（访问令牌 + 用户）。"""
+		if not isinstance(result, dict) or not result.get('success'):
+			return None
+
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return None
+
+		token = data.get('access_token')
+		if not isinstance(token, str) or not token.strip():
+			return None
+
+		user = data.get('user') if isinstance(data.get('user'), dict) else {}
+		api_user = user.get('id')
+		if api_user is None:
+			api_user = data.get('id')
+		api_user = str(api_user).strip() if api_user is not None else ''
+		if not api_user:
+			return None
+
+		return {
+			'access_token': token.strip(),
+			'access_expires_at': data.get('access_expires_at'),
+			'api_user': api_user,
+			'account_name': self._extract_account_name(user) or self._extract_account_name(data),
+		}
+
+	@staticmethod
+	def _apply_auth_bundle(account_info: dict[str, Any], bundle: dict[str, Any]) -> None:
+		"""把 auth bundle 写回账号配置，供下一次运行直接使用或静默刷新。"""
+		account_info['access_token'] = bundle['access_token']
+
+		expires_at = bundle.get('access_expires_at')
+		if expires_at is None:
+			account_info.pop('access_expires_at', None)
+		else:
+			account_info['access_expires_at'] = expires_at
+
+		account_info['api_user'] = bundle['api_user']
+
+		session_cookie = bundle.get('session_cookie')
+		if session_cookie:
+			account_info['cookies'] = {'new_api_has_session': session_cookie}
+		else:
+			# 登录/刷新已成功，旧 cookie 不应继续写回账号配置
+			account_info['cookies'] = {}
+
+	def _purge_stale_cookies(self, client: Any) -> None:
+		"""只保留 WAF cookies 与新版登录会话，移除已失效的旧版 cookie。"""
+		cookies = getattr(client, 'cookies', None)
+		if cookies is None:
+			return
+
+		keep = set(self.Config.WAF.COOKIE_NAMES) | {'new_api_has_session'}
+		try:
+			cookie_names = list(cookies.keys())
+		except TypeError:
+			return
+
+		for name in cookie_names:
+			if name not in keep:
+				cookies.delete(name)
 
 	async def _post_checkin_with_retry(
 		self,
@@ -580,9 +911,14 @@ class CheckinService:
 		max_attempts = self.Config.Retry.WAF_MAX_ATTEMPTS
 		delay_seconds = self.Config.Retry.DELAY_SECONDS
 
+		# WAF cookies 在一个运行周期内可复用，避免为每个账号重复启动浏览器并刺激频率控制
+		if self._waf_cookies_cache:
+			return self._waf_cookies_cache
+
 		for attempt in range(1, max_attempts + 1):
 			waf_cookies = await self._fetch_waf_cookies_once(account_name)
 			if waf_cookies:
+				self._waf_cookies_cache = waf_cookies
 				return waf_cookies
 
 			if attempt < max_attempts:
@@ -706,8 +1042,16 @@ class CheckinService:
 				timeout=30,
 			)
 
-			# 认证失败需要向上层暴露稳定原因，才能只在 session 失效时刷新。
-			if response.status_code in (401, 403):
+			# 认证失败需要向上层暴露稳定原因，才能只在访问令牌失效时刷新。
+			# WAF 限流同样是 403，但属于上游故障，不能据此要求更换凭据。
+			if response.status_code in (401, 403, 429):
+				if self._is_waf_block_response(response):
+					fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
+					return {
+						'success': False,
+						'error': fault.message,
+						'reason': 'waf_rate_limited',
+					}
 				return {
 					'success': False,
 					'error': self._build_credential_error(f'HTTP {response.status_code}'),
@@ -725,10 +1069,20 @@ class CheckinService:
 			try:
 				data = response.json()
 			except json.JSONDecodeError:
+				if self._is_waf_block_response(response):
+					fault = self._mark_waf_blocked(f'HTTP {response.status_code}')
+					return {
+						'success': False,
+						'error': fault.message,
+						'reason': 'waf_rate_limited',
+					}
+
+				# 未认证请求可能被重定向到登录页（HTTP 200 HTML），
+				# 这不是有效用户信息，应触发后续的静默刷新/登录。
 				return {
 					'success': False,
-					'error': '获取用户信息失败：无效的 JSON 响应',
-					'reason': 'invalid_response',
+					'error': self._build_credential_error('用户信息接口返回非 JSON 页面'),
+					'reason': 'authentication_failed',
 				}
 
 			# API 响应失败
@@ -754,17 +1108,17 @@ class CheckinService:
 				'display': privacy_handler.get_safe_balance_display(quota=quota, used=used_quota),
 			}
 
-		except httpx.TimeoutException:
+		except httpx.TimeoutException as exc:
 			return {
 				'success': False,
-				'error': '获取用户信息失败：请求超时',
+				'error': f'获取用户信息失败：请求超时（{type(exc).__name__}）',
 				'reason': 'timeout',
 			}
 
-		except httpx.RequestError:
+		except httpx.RequestError as exc:
 			return {
 				'success': False,
-				'error': '获取用户信息失败：网络错误',
+				'error': f'获取用户信息失败：网络错误（{type(exc).__name__}）',
 				'reason': 'network_error',
 			}
 
