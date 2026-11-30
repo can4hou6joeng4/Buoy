@@ -20,10 +20,14 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
   -> 响应 data.access_token + data.user.id
   -> Set-Cookie: new_api_has_session
   -> GET /api/user/self（验证 Bearer 令牌，提取 display_name）
+  -> GET /api/user/checkin（读取 enabled 与 stats.checked_in_today）
+       -> checked_in_today=true：幂等成功，不再 POST
+       -> enabled=false：记录站点未开放签到，不再 POST
+       -> 状态不明确：继续 POST，避免接口演进导致漏签
   -> POST /api/user/checkin（由 GitHub Actions 执行每日签到）
   -> 接口失败（WAF/鉴权/网络）且 BROWSER_CHECKIN_ENABLED=true
        -> Playwright 打开 /sign-in 完成 ESA 挑战
-       -> 在页面上下文依次登录、GET /api/user/self、POST /api/user/checkin
+       -> 在页面上下文依次登录、GET /api/user/self、GET /api/user/checkin、POST /api/user/checkin
   -> 更新 production/ANYROUTER_ACCOUNTS
 ```
 
@@ -133,13 +137,29 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
 
 ### 4. 签到
 
+签到前先调用 `GET /api/user/checkin` 读取当天状态：
+
+- 响应 `data.enabled=false`：站点当前未开放签到，记录为账号失败但不再 `POST`；
+- `data.enabled=true` 且 `data.stats.checked_in_today=true`：按幂等成功处理，不再 `POST`；
+- `checked_in_today=false`：继续提交签到；
+- 非 200、非 JSON、字段缺失或类型异常：继续原 `POST` 流程，避免接口演进导致漏签。
+
+状态预检只用于减少重复请求，不替代真正的签到。工作流每 6 小时触发一次，状态预检可以让当天后续运行不再重复
+调用签到接口。
+
+签到请求：
+
 - 方法：`POST`
 - URL：`https://anyrouter.top/api/user/checkin`
 - 请求头：`Authorization: Bearer <access_token>`、`X-Requested-With: XMLHttpRequest`
 - 请求体：无；仅在站点启用 Turnstile 时追加 `?turnstile=<token>`
 - Cookie：WAF Cookie 和 `new_api_has_session`
 
-成功响应包含 `data.quota_awarded`。若当天已签到，服务端会返回业务错误文案；实现将“今日已签到”视为幂等成功。
+成功响应包含 `data.quota_awarded`，可能同时包含 `data.checkin_date`。实现会校验已出现字段的可信性：
+`quota_awarded` 必须是非负整数，`checkin_date` 必须是合法的 `YYYY-MM-DD`；字段存在但异常时记为“签到结果无法验证”，
+不会向通知层报告未经确认的奖励。若当天已签到，服务端会返回业务错误文案；实现将“今日已签到 / 重复签到”等视为
+幂等成功。业务文案中出现 `请求次数过多`、`限流`、`too many requests` 等限流特征时，按上游限流熔断后续账号。
+
 独立刷新脚本只负责刷新和验证凭据，不调用该接口。签到仍由 `.github/workflows/checkin.yml` 的计划任务执行。
 
 ### 5. WAF 频率控制
@@ -162,8 +182,9 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
 2. 等待页面完成 ESA 挑战并取得 `acw_tc`、`cdn_sec_tc`、`acw_sc__v2`；
 3. 在登录页上下文执行同源 `fetch`：`POST /api/user/login?turnstile=`，携带账号密码；
 4. 从浏览器上下文读取 `new_api_has_session`，保存登录返回的 `access_token`、`access_expires_at`、`api_user`；
-5. 打开 `/profile`，在页面上下文依次调用 `GET /api/user/self` 和 `POST /api/user/checkin`，请求头与站点自身
-   签到请求一致（`Authorization: Bearer`、`X-Requested-With`，由浏览器自动补充 `Referer` / `Origin`）；
+5. 打开 `/profile`，在页面上下文依次调用 `GET /api/user/self`、`GET /api/user/checkin` 和
+   `POST /api/user/checkin`，请求头与站点自身签到请求一致（`Authorization: Bearer`、`X-Requested-With`，
+   由浏览器自动补充 `Referer` / `Origin`）；状态预检与接口流程使用同一套幂等判断；
 6. 签到成功后，本次运行的剩余账号直接复用浏览器流程，避免继续用 httpx 撞击 WAF。
 
 浏览器流程与接口流程共用同一套账号字段和幂等判断。浏览器启动失败、缺少 WAF cookies 等本地问题按普通账号

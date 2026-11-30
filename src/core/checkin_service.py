@@ -1,6 +1,8 @@
 import asyncio
 import json
+import math
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -125,8 +127,32 @@ class CheckinService:
 				'今天已签到',
 				'已经签到',
 				'已签到',
+				'重复签到',
 				'already checked',
 				'already signed',
+				'no reward',
+			)
+
+			# 站点关闭签到时不应继续提交签到请求；这类文案需要与普通业务失败区分。
+			INACTIVE_MARKERS = (
+				'未开启签到',
+				'签到未开启',
+				'签到功能未开启',
+				'签到未开放',
+				'not support checkin',
+				'checkin not supported',
+				'checkin is disabled',
+			)
+
+			# 业务层限流与 ESA WAF 限流同属上游问题：继续逐账号重试只会延长封禁。
+			RATE_LIMIT_MARKERS = (
+				'请求次数过多',
+				'请求过多',
+				'请求过于频繁',
+				'限流',
+				'too many requests',
+				'rate limit',
+				'rate_limit',
 			)
 
 		class Retry:
@@ -203,6 +229,15 @@ class CheckinService:
 		message: str
 		attempts: int
 		url: str = 'https://anyrouter.top/login'
+
+	@dataclass(frozen=True)
+	class CheckinStatus:
+		"""GET /api/user/checkin 的预检结论"""
+
+		# proceed / already_done / inactive / waf / authentication_failed / upstream_fault
+		action: str
+		message: str = ''
+		fault: Any = None
 
 	def __init__(self):
 		self.refreshed_credentials_count = 0
@@ -521,6 +556,38 @@ class CheckinService:
 					'Referer': self.Config.URLs.PROFILE,
 				})  # fmt: skip
 
+				# 工作流每 6 小时触发一次。先读取当天签到状态，已签到时不再重复 POST，
+				# 可显著减少签到接口的请求次数；状态不明确时继续原 POST 流程。
+				preflight = await self._preflight_checkin_status(client, checkin_headers, account_name)
+				if preflight.action == 'already_done':
+					logger.info('今日已签到，跳过重复签到请求', account_name=account_name)
+					if user_info is not None:
+						user_info['checkin_already_done'] = True
+					return True, user_info, None
+				if preflight.action == 'inactive':
+					logger.warning(preflight.message or '站点当前未开放签到', account_name=account_name)
+					if user_info is not None:
+						user_info['checkin_inactive'] = True
+					return False, user_info, None
+				if preflight.action == 'waf':
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						user_info,
+						preflight.fault,
+					)
+				if preflight.action == 'authentication_failed':
+					return await self._try_browser_fallback(
+						account_info,
+						account_name,
+						privacy_handler,
+						{'success': False, 'error': preflight.message, 'reason': 'authentication_failed'},
+						None,
+					)
+				if preflight.action == 'upstream_fault':
+					return False, user_info, preflight.fault
+
 				response = await self._post_checkin_with_retry(
 					client=client,
 					headers=checkin_headers,
@@ -632,6 +699,16 @@ class CheckinService:
 			return False, user_info, None
 
 		if result.get('success') is True or result.get('ret') == 1 or result.get('code') == 0:
+			# 现代协议的成功响应必须带有可验证的奖励/日期字段；字段存在但异常时
+			# 不能向通知层报告一个未经确认的签到结果。老版 ret/code 响应保持原样。
+			if result.get('success') is True:
+				validation_error = self._validate_checkin_success(result)
+				if validation_error:
+					logger.error(f'签到结果无法验证 - {validation_error}', account_name)
+					if user_info is not None:
+						user_info['checkin_unverified'] = True
+					return False, user_info, None
+
 			awarded = self._extract_awarded_quota(result)
 			if awarded is not None:
 				if user_info is not None:
@@ -647,7 +724,22 @@ class CheckinService:
 		lowered = error_msg.lower()
 		if any(marker in lowered for marker in self.Config.Checkin.ALREADY_CHECKED_IN_MARKERS):
 			logger.info(f'今日已签到，按成功处理 - {error_msg}', account_name)
+			if user_info is not None:
+				user_info['checkin_already_done'] = True
 			return True, user_info, None
+
+		# 站点主动关闭签到时继续 POST 没有意义，也不应触发浏览器兜底。
+		if any(marker in lowered for marker in self.Config.Checkin.INACTIVE_MARKERS):
+			logger.warning(f'站点未开放签到 - {error_msg}', account_name=account_name)
+			if user_info is not None:
+				user_info['checkin_inactive'] = True
+			return False, user_info, None
+
+		# 业务层限流与 ESA WAF 同属上游限流：熔断后续账号，避免延长封禁。
+		if any(marker in lowered for marker in self.Config.Checkin.RATE_LIMIT_MARKERS):
+			fault = self._mark_waf_blocked(f'签到接口限流：{error_msg}')
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return False, user_info, fault
 
 		# 响应体透传了服务端数据库/网关错误，归类为上游故障
 		fault = self._detect_upstream_fault(error_msg)
@@ -659,15 +751,136 @@ class CheckinService:
 		return False, user_info, None
 
 	@staticmethod
-	def _extract_awarded_quota(result: dict[str, Any]) -> float | None:
+	def _is_valid_quota_award(value: Any) -> bool:
+		"""奖励额度必须是有限的非负整数；bool 在 Python 中也是 int，需要单独排除。"""
+		if isinstance(value, bool):
+			return False
+		if isinstance(value, int):
+			return value >= 0
+		if isinstance(value, float):
+			return math.isfinite(value) and value >= 0 and value.is_integer()
+		return False
+
+	@classmethod
+	def _validate_checkin_success(cls, result: dict[str, Any]) -> str | None:
+		"""
+		校验现代签到成功响应中的关键字段。
+
+		只校验响应中实际出现的字段：站点后续增减字段时仍能正常签到，
+		但 quota_awarded / checkin_date 一旦出现，就必须是可信值。
+		"""
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return None
+
+		if 'quota_awarded' in data and not cls._is_valid_quota_award(data['quota_awarded']):
+			return f'quota_awarded 字段异常：{data["quota_awarded"]!r}'
+
+		if 'checkin_date' in data:
+			value = data['checkin_date']
+			if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', value):
+				return f'checkin_date 格式异常：{value!r}'
+			try:
+				datetime.strptime(value, '%Y-%m-%d')
+			except ValueError:
+				return f'checkin_date 不是有效日期：{value!r}'
+
+		return None
+
+	@classmethod
+	def _extract_awarded_quota(cls, result: dict[str, Any]) -> float | None:
 		"""从签到成功响应中提取本次奖励额度。"""
 		data = result.get('data')
 		if not isinstance(data, dict):
 			return None
 		value = data.get('quota_awarded')
-		if isinstance(value, bool) or not isinstance(value, (int, float)):
+		if not cls._is_valid_quota_award(value):
 			return None
 		return float(value)
+
+	async def _preflight_checkin_status(
+		self,
+		client,
+		headers: dict[str, str],
+		account_name: str,
+	) -> CheckinStatus:
+		"""
+		用 GET /api/user/checkin 读取当天签到状态。
+
+		该请求只用于减少重复 POST：状态明确已签到时直接幂等成功；明确关闭签到
+		时不再提交；网络错误、非 JSON、字段缺失等无法确认的情况一律继续原
+		POST 流程，避免接口演进导致漏签。
+		"""
+		try:
+			response = await client.get(
+				url=self.Config.URLs.CHECKIN,
+				headers=headers,
+				timeout=30,
+			)
+		except (httpx.TimeoutException, httpx.RequestError) as exc:
+			logger.warning(
+				f'签到状态预检失败，继续执行签到 - {type(exc).__name__}',
+				account_name=account_name,
+			)
+			return self.CheckinStatus(action='proceed')
+
+		if self._is_waf_block_response(response):
+			fault = self._mark_waf_blocked(f'状态预检 HTTP {response.status_code}')
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return self.CheckinStatus(action='waf', fault=fault)
+
+		if response.status_code >= 500:
+			fault = self.UpstreamFault(
+				reason='upstream_server_error',
+				message=f'签到状态接口返回 HTTP {response.status_code}',
+			)
+			logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+			return self.CheckinStatus(action='upstream_fault', fault=fault)
+
+		if response.status_code in (401, 403):
+			return self.CheckinStatus(
+				action='authentication_failed',
+				message=self._build_credential_error(f'状态预检 HTTP {response.status_code}'),
+			)
+
+		if response.status_code != 200:
+			logger.warning(
+				f'签到状态预检返回 HTTP {response.status_code}，继续执行签到',
+				account_name=account_name,
+			)
+			return self.CheckinStatus(action='proceed')
+
+		try:
+			result = response.json()
+		except json.JSONDecodeError:
+			logger.warning('签到状态预检响应不是 JSON，继续执行签到', account_name=account_name)
+			return self.CheckinStatus(action='proceed')
+
+		return self._interpret_checkin_status(result)
+
+	def _interpret_checkin_status(self, result: Any) -> CheckinStatus:
+		"""解析 GET /api/user/checkin 的响应；无法确认时返回 proceed。"""
+		if not isinstance(result, dict) or result.get('success') is not True:
+			return self.CheckinStatus(action='proceed')
+
+		data = result.get('data')
+		if not isinstance(data, dict):
+			return self.CheckinStatus(action='proceed')
+
+		if data.get('enabled') is False:
+			return self.CheckinStatus(action='inactive', message='站点当前未开放签到')
+		if data.get('enabled') is not True:
+			return self.CheckinStatus(action='proceed')
+
+		stats = data.get('stats')
+		checked_in_today = stats.get('checked_in_today') if isinstance(stats, dict) else None
+		if checked_in_today is True:
+			return self.CheckinStatus(action='already_done', message='今日已签到')
+		if checked_in_today is False:
+			return self.CheckinStatus(action='proceed')
+
+		# 字段缺失或类型异常时不擅自跳过签到
+		return self.CheckinStatus(action='proceed')
 
 	async def _try_browser_fallback(
 		self,
@@ -880,6 +1093,52 @@ class CheckinService:
 					account_info['name'] = resolved_name
 					self._mark_account_updated(account_info)
 				logger.info(user_info['display'], account_name)
+
+				# 与接口流程一致：先读取当天签到状态，已签到时不再重复 POST。
+				status_payload = await self._browser_fetch(
+					page,
+					self.Config.URLs.CHECKIN,
+					{'headers': {'Authorization': f'Bearer {access_token}', 'X-Requested-With': 'XMLHttpRequest'}},
+				)
+				status_code = status_payload.get('status')
+				status_text = str(status_payload.get('text') or '')
+				if self._is_waf_text(status_text) or status_code == 429:
+					fault = self._mark_waf_blocked(f'HTTP {status_code}')
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, user_info, fault
+				if isinstance(status_code, int) and status_code >= 500:
+					fault = self.UpstreamFault(
+						reason='upstream_server_error',
+						message=f'浏览器签到状态接口返回 HTTP {status_code}',
+					)
+					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+					return False, user_info, fault
+				if status_code in (401, 403):
+					return False, {
+						'success': False,
+						'error': self._build_credential_error(f'浏览器签到状态预检返回 HTTP {status_code}'),
+						'reason': 'authentication_failed',
+					}, None
+				if status_code == 200:
+					try:
+						status_result = json.loads(status_text)
+					except json.JSONDecodeError:
+						status_result = None
+					if isinstance(status_result, dict):
+						interpreted = self._interpret_checkin_status(status_result)
+						if interpreted.action == 'already_done':
+							logger.info('浏览器兜底：今日已签到，跳过重复签到请求', account_name=account_name)
+							if user_info is not None:
+								user_info['checkin_already_done'] = True
+							return True, user_info, None
+						if interpreted.action == 'inactive':
+							logger.warning(
+								interpreted.message or '站点当前未开放签到',
+								account_name=account_name,
+							)
+							if user_info is not None:
+								user_info['checkin_inactive'] = True
+							return False, user_info, None
 
 				checkin_payload = await self._browser_fetch(
 					page,

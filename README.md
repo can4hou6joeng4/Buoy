@@ -170,6 +170,12 @@ httpx 撞击 WAF；浏览器流程也失败时，将该账号归为 `upstream_fa
 不会误报为账号凭据失效。该兜底要求账号配置同时包含 `username` 和 `password`；只保存 `access_token` /
 `new_api_has_session` 的账号无法使用。设置 `BROWSER_CHECKIN_ENABLED=false` 可完全关闭。
 
+签到前会先调用 `GET /api/user/checkin` 读取当天状态：`data.stats.checked_in_today=true` 时直接按幂等成功处理，
+不再重复 `POST`；`data.enabled=false` 时记录站点未开放签到，也不再提交。该请求只用于减少重复请求，
+响应缺失、非 JSON、非 200 或字段类型异常时仍会继续原签到流程，避免接口演进导致漏签。成功响应中的
+`data.quota_awarded` 与 `data.checkin_date` 一旦出现就会校验：额度必须是非负整数，日期必须是合法的
+`YYYY-MM-DD`；字段异常时记为无法验证，不会向通知层报告未经确认的奖励。
+
 > 兼容性说明：仓库内置的 Fork 工作流只加载 `ANYROUTER_ACCOUNTS`，并以它作为自动写回的唯一持久化目标；
 > 已经存储在 Environment 中的 `ANYROUTER_ACCOUNT_*` Secret 不会被该工作流读取。复合 Action 和本地运行仍支持
 > 下文的 `ANYROUTER_ACCOUNT_*` 前缀配置，但启用自动写回时不要同时向进程注入这类覆盖值。

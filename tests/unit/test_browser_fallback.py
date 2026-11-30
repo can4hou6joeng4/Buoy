@@ -38,6 +38,16 @@ def build_checkin_text() -> str:
 	return json.dumps({'success': True, 'data': {'quota_awarded': 500_000}})
 
 
+def build_checkin_status_text(checked_in_today: bool = False) -> str:
+	return json.dumps({
+		'success': True,
+		'data': {
+			'enabled': True,
+			'stats': {'checked_in_today': checked_in_today},
+		},
+	})
+
+
 def build_browser_harness(evaluate_results, cookies=None):
 	"""构造完整的 Playwright mock，返回 manager、page、context、browser。"""
 	page = MagicMock()
@@ -261,6 +271,7 @@ class TestBrowserFlow:
 		manager, page, _, _ = build_browser_harness([
 			{'status': 200, 'text': build_auth_bundle_text()},
 			{'status': 200, 'text': build_user_info_text()},
+			{'status': 200, 'text': build_checkin_status_text()},
 			{'status': 200, 'text': build_checkin_text()},
 		])
 
@@ -283,15 +294,67 @@ class TestBrowserFlow:
 		assert service.updated_accounts_count == 1
 
 		calls = page.evaluate.await_args_list
-		assert len(calls) == 3, '应依次调用登录、用户信息、签到三个接口'
+		assert len(calls) == 4, '应依次调用登录、用户信息、签到状态、签到四个接口'
 		login_arg = calls[0].args[1]
 		assert login_arg['url'] == '/api/user/login?turnstile='
 		assert login_arg['options']['method'] == 'POST'
 		assert 'username' in json.loads(login_arg['options']['body'])
-		checkin_arg = calls[2].args[1]
+		status_arg = calls[2].args[1]
+		assert status_arg['url'] == service.Config.URLs.CHECKIN
+		assert 'method' not in status_arg['options'], '状态预检必须是 GET'
+		checkin_arg = calls[3].args[1]
 		assert checkin_arg['url'] == service.Config.URLs.CHECKIN
 		assert checkin_arg['options']['method'] == 'POST'
 		assert checkin_arg['options']['headers']['Authorization'] == 'Bearer browser-token'
+
+	@pytest.mark.asyncio
+	async def test_preflight_already_checked_in_skips_post(self):
+		"""浏览器流程同样先读状态；已签到时不再重复 POST。"""
+		service = CheckinService()
+		manager, page, _, _ = build_browser_harness([
+			{'status': 200, 'text': build_auth_bundle_text()},
+			{'status': 200, 'text': build_user_info_text()},
+			{'status': 200, 'text': build_checkin_status_text(checked_in_today=True)},
+		])
+
+		with patch('core.checkin_service.async_playwright', return_value=manager):
+			success, user_info, fault = await service._check_in_with_browser(
+				{'username': 'u', 'password': 'p'},
+				'账号',
+				build_privacy_handler(),
+			)
+
+		assert success is True
+		assert fault is None
+		assert user_info is not None and user_info['checkin_already_done'] is True
+		assert page.evaluate.await_count == 3
+		status_arg = page.evaluate.await_args_list[2].args[1]
+		assert status_arg['url'] == service.Config.URLs.CHECKIN
+		assert 'method' not in status_arg['options']
+
+	@pytest.mark.asyncio
+	async def test_preflight_disabled_checkin_skips_post(self):
+		service = CheckinService()
+		manager, page, _, _ = build_browser_harness([
+			{'status': 200, 'text': build_auth_bundle_text()},
+			{'status': 200, 'text': build_user_info_text()},
+			{
+				'status': 200,
+				'text': json.dumps({'success': True, 'data': {'enabled': False, 'stats': {}}}),
+			},
+		])
+
+		with patch('core.checkin_service.async_playwright', return_value=manager):
+			success, user_info, fault = await service._check_in_with_browser(
+				{'username': 'u', 'password': 'p'},
+				'账号',
+				build_privacy_handler(),
+			)
+
+		assert success is False
+		assert fault is None
+		assert user_info is not None and user_info['checkin_inactive'] is True
+		assert page.evaluate.await_count == 3
 
 	@pytest.mark.asyncio
 	async def test_login_waf_challenge_returns_upstream_fault(self):
@@ -414,6 +477,7 @@ class TestBrowserFlow:
 		manager, _, _, _ = build_browser_harness([
 			{'status': 200, 'text': build_auth_bundle_text()},
 			{'status': 200, 'text': build_user_info_text()},
+			{'status': 200, 'text': build_checkin_status_text()},
 			{'status': 500, 'text': 'internal error'},
 		])
 
