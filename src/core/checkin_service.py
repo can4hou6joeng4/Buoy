@@ -1095,50 +1095,61 @@ class CheckinService:
 				logger.info(user_info['display'], account_name)
 
 				# 与接口流程一致：先读取当天签到状态，已签到时不再重复 POST。
-				status_payload = await self._browser_fetch(
-					page,
-					self.Config.URLs.CHECKIN,
-					{'headers': {'Authorization': f'Bearer {access_token}', 'X-Requested-With': 'XMLHttpRequest'}},
-				)
-				status_code = status_payload.get('status')
-				status_text = str(status_payload.get('text') or '')
-				if self._is_waf_text(status_text) or status_code == 429:
-					fault = self._mark_waf_blocked(f'HTTP {status_code}')
-					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
-					return False, user_info, fault
-				if isinstance(status_code, int) and status_code >= 500:
-					fault = self.UpstreamFault(
-						reason='upstream_server_error',
-						message=f'浏览器签到状态接口返回 HTTP {status_code}',
+				# 状态预检是可选的优化请求，超时或失败时必须继续签到，
+				# 不能因为一次预检失败就熔断本次运行的后续账号。
+				try:
+					status_payload = await self._browser_fetch(
+						page,
+						self.Config.URLs.CHECKIN,
+						{'headers': {'Authorization': f'Bearer {access_token}', 'X-Requested-With': 'XMLHttpRequest'}},
 					)
-					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
-					return False, user_info, fault
-				if status_code in (401, 403):
-					return False, {
-						'success': False,
-						'error': self._build_credential_error(f'浏览器签到状态预检返回 HTTP {status_code}'),
-						'reason': 'authentication_failed',
-					}, None
-				if status_code == 200:
-					try:
-						status_result = json.loads(status_text)
-					except json.JSONDecodeError:
-						status_result = None
-					if isinstance(status_result, dict):
-						interpreted = self._interpret_checkin_status(status_result)
-						if interpreted.action == 'already_done':
-							logger.info('浏览器兜底：今日已签到，跳过重复签到请求', account_name=account_name)
-							if user_info is not None:
-								user_info['checkin_already_done'] = True
-							return True, user_info, None
-						if interpreted.action == 'inactive':
-							logger.warning(
-								interpreted.message or '站点当前未开放签到',
-								account_name=account_name,
-							)
-							if user_info is not None:
-								user_info['checkin_inactive'] = True
-							return False, user_info, None
+				except Exception as exc:
+					logger.warning(
+						f'浏览器兜底：签到状态预检失败，继续执行签到 - {type(exc).__name__}',
+						account_name=account_name,
+					)
+					status_payload = None
+
+				if status_payload is not None:
+					status_code = status_payload.get('status')
+					status_text = str(status_payload.get('text') or '')
+					if self._is_waf_text(status_text) or status_code == 429:
+						fault = self._mark_waf_blocked(f'HTTP {status_code}')
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					if isinstance(status_code, int) and status_code >= 500:
+						fault = self.UpstreamFault(
+							reason='upstream_server_error',
+							message=f'浏览器签到状态接口返回 HTTP {status_code}',
+						)
+						logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
+						return False, user_info, fault
+					if status_code in (401, 403):
+						return False, {
+							'success': False,
+							'error': self._build_credential_error(f'浏览器签到状态预检返回 HTTP {status_code}'),
+							'reason': 'authentication_failed',
+						}, None
+					if status_code == 200:
+						try:
+							status_result = json.loads(status_text)
+						except json.JSONDecodeError:
+							status_result = None
+						if isinstance(status_result, dict):
+							interpreted = self._interpret_checkin_status(status_result)
+							if interpreted.action == 'already_done':
+								logger.info('浏览器兜底：今日已签到，跳过重复签到请求', account_name=account_name)
+								if user_info is not None:
+									user_info['checkin_already_done'] = True
+								return True, user_info, None
+							if interpreted.action == 'inactive':
+								logger.warning(
+									interpreted.message or '站点当前未开放签到',
+									account_name=account_name,
+								)
+								if user_info is not None:
+									user_info['checkin_inactive'] = True
+								return False, user_info, None
 
 				checkin_payload = await self._browser_fetch(
 					page,

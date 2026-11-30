@@ -357,6 +357,32 @@ class TestBrowserFlow:
 		assert page.evaluate.await_count == 3
 
 	@pytest.mark.asyncio
+	async def test_preflight_timeout_falls_through_to_post(self):
+		"""状态预检只是优化；超时后必须继续签到，不能熔断后续账号。"""
+		service = CheckinService()
+		manager, page, _, _ = build_browser_harness([
+			{'status': 200, 'text': build_auth_bundle_text()},
+			{'status': 200, 'text': build_user_info_text()},
+			Exception('Page.evaluate: TimeoutError: signal timed out'),
+			{'status': 200, 'text': build_checkin_text()},
+		])
+
+		with patch('core.checkin_service.async_playwright', return_value=manager):
+			success, user_info, fault = await service._check_in_with_browser(
+				{'username': 'u', 'password': 'p'},
+				'账号',
+				build_privacy_handler(),
+			)
+
+		assert success is True
+		assert fault is None
+		assert user_info is not None and user_info['checkin_awarded'] == 500_000.0
+		assert service.waf_blocked is False
+		assert page.evaluate.await_count == 4
+		checkin_arg = page.evaluate.await_args_list[3].args[1]
+		assert checkin_arg['options']['method'] == 'POST'
+
+	@pytest.mark.asyncio
 	async def test_login_waf_challenge_returns_upstream_fault(self):
 		service = CheckinService()
 		manager, page, _, _ = build_browser_harness([
