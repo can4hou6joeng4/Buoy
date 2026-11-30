@@ -96,8 +96,8 @@ jobs:
           telegram-notif-config: ${{ secrets.TELEGRAM_NOTIF_CONFIG }}
           # 可选：通知触发条件，默认在失败、任意账号余额变化、新增账号首次建立基线时通知
           notify-triggers: failed,balance_changed,first_seen
-          # 可选：账号之间的请求间隔秒数，默认 60，用于规避 WAF 频率控制
-          account-delay-seconds: 60
+          # 可选：账号之间的请求间隔秒数，默认 300，用于规避 WAF 频率控制
+          account-delay-seconds: 300
           # ... 其他通知配置
 ```
 
@@ -158,7 +158,7 @@ jobs:
 #### 账号请求间隔与 WAF 频率控制
 
 AnyRouter 的阿里云 ESA WAF 会对短时间内的重复请求返回 HTTP 403 HTML（`Denied by http_ratelimit`）。
-Fork 工作流和 Composite Action 默认在账号之间等待 60 秒（`ACCOUNT_DELAY_SECONDS`，Composite Action 也可用
+Fork 工作流和 Composite Action 默认在账号之间等待 300 秒（`ACCOUNT_DELAY_SECONDS`，Composite Action 也可用
 `account-delay-seconds` 输入覆盖）；本地直接运行默认为 0。若仍触发 WAF，工具会把该账号归为
 `upstream_fault`、停止本次运行剩余请求，并在通知中说明，不会误报为账号凭据失效。
 

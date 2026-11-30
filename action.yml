@@ -45,7 +45,7 @@ inputs:
   account-delay-seconds:
     description: '账号之间的请求间隔秒数，用于规避 AnyRouter WAF 频率控制'
     required: false
-    default: '60'
+    default: '300'
 
 runs:
   using: 'composite'

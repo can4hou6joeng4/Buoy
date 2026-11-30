@@ -25,8 +25,8 @@ jobs:
       TIMESTAMP_FORMAT: ${{ secrets.TIMESTAMP_FORMAT }}
       # 账号配置
       ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
-      # 账号之间的请求间隔，降低触发 AnyRouter WAF 频率控制的概率（默认 60 秒）
-      ACCOUNT_DELAY_SECONDS: ${{ vars.ACCOUNT_DELAY_SECONDS || '60' }}
+      # 账号之间的请求间隔，降低触发 AnyRouter WAF 频率控制的概率（默认 300 秒）
+      ACCOUNT_DELAY_SECONDS: ${{ vars.ACCOUNT_DELAY_SECONDS || '300' }}
       # 是否显示敏感信息
       SHOW_SENSITIVE_INFO: ${{ secrets.SHOW_SENSITIVE_INFO }}
       # 仅显示真实账号名称，不公开余额等其他敏感信息

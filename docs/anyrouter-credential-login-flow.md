@@ -146,7 +146,7 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
 
 - 归类为 `waf_rate_limited` 上游故障，不计入账号失败；
 - 本次运行停止后续账号的浏览器和 HTTP 请求，避免延长封禁；
-- 工作流在账号之间等待 `ACCOUNT_DELAY_SECONDS`（默认 60 秒）后再处理下一个账号。
+- 工作流在账号之间等待 `ACCOUNT_DELAY_SECONDS`（默认 300 秒）后再处理下一个账号。
 
 ## 何时自动刷新
 
