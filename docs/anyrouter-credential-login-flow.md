@@ -21,6 +21,9 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
   -> Set-Cookie: new_api_has_session
   -> GET /api/user/self（验证 Bearer 令牌，提取 display_name）
   -> POST /api/user/checkin（由 GitHub Actions 执行每日签到）
+  -> 接口失败（WAF/鉴权/网络）且 BROWSER_CHECKIN_ENABLED=true
+       -> Playwright 打开 /sign-in 完成 ESA 挑战
+       -> 在页面上下文依次登录、GET /api/user/self、POST /api/user/checkin
   -> 更新 production/ANYROUTER_ACCOUNTS
 ```
 
@@ -142,11 +145,31 @@ GitHub Actions 执行，同时在 `access_token` / `new_api_has_session` 缺失�
 ### 5. WAF 频率控制
 
 阿里云 ESA 在短时间内收到过多请求时会返回 HTTP 403 HTML，正文包含 `Denied by http_ratelimit` 和
-`RuleID: 21888958`。这类响应不是账号凭据失效，处理方式为：
+`RuleID: 21888958`；也可能返回 HTTP 200 HTML 的 JS 挑战页（含 `acw_sc__v2` / `arg1=`）。这两类响应都不是
+账号凭据失效，处理方式为：
 
 - 归类为 `waf_rate_limited` 上游故障，不计入账号失败；
-- 本次运行停止后续账号的浏览器和 HTTP 请求，避免延长封禁；
+- 优先尝试下面的浏览器完整流程兜底；
+- 兜底也失败时停止本次运行后续账号的浏览器和 HTTP 请求，避免延长封禁；
 - 工作流在账号之间等待 `ACCOUNT_DELAY_SECONDS`（默认 300 秒）后再处理下一个账号。
+
+### 6. 浏览器完整流程兜底
+
+接口路径被 WAF、鉴权或网络错误阻断时，可以设置 `BROWSER_CHECKIN_ENABLED=true` 启用浏览器兜底。该流程要求
+账号同时配置 `username` 和 `password`，执行顺序为：
+
+1. 启动隔离的 Playwright Chromium，打开 `GET https://anyrouter.top/sign-in`；
+2. 等待页面完成 ESA 挑战并取得 `acw_tc`、`cdn_sec_tc`、`acw_sc__v2`；
+3. 在登录页上下文执行同源 `fetch`：`POST /api/user/login?turnstile=`，携带账号密码；
+4. 从浏览器上下文读取 `new_api_has_session`，保存登录返回的 `access_token`、`access_expires_at`、`api_user`；
+5. 打开 `/profile`，在页面上下文依次调用 `GET /api/user/self` 和 `POST /api/user/checkin`，请求头与站点自身
+   签到请求一致（`Authorization: Bearer`、`X-Requested-With`，由浏览器自动补充 `Referer` / `Origin`）；
+6. 签到成功后，本次运行的剩余账号直接复用浏览器流程，避免继续用 httpx 撞击 WAF。
+
+浏览器流程与接口流程共用同一套账号字段和幂等判断。浏览器启动失败、缺少 WAF cookies 等本地问题按普通账号
+失败处理；TLS、连接超时、挑战页等上游问题按 `upstream_fault` 处理并熔断。设置
+`BROWSER_CHECKIN_ENABLED=false` 可完全关闭该兜底。Composite Action 对应输入为
+`browser-checkin-enabled`。
 
 ## 何时自动刷新
 
@@ -235,12 +258,13 @@ gh secret set ANYROUTER_ACCOUNTS \
 - Secret `ANYROUTER_ACCOUNTS`：账号数组。
 - Secret `BUOY_SECRET_SYNC_TOKEN`：限当前仓库、具有 Environments 读写权限的 fine-grained PAT。
 - Variable `SHOW_ACCOUNT_NAMES=true`：显示账号真实名称，但继续隐藏余额。
+- Variable `BROWSER_CHECKIN_ENABLED`：接口失败时是否启用浏览器兜底；未设置时内置工作流默认为 `true`。
 
 工作流执行顺序：
 
 1. 使用 Secret 中已有 `access_token` 验证账号。
 2. 令牌过期时用 `new_api_has_session` 静默刷新；会话失效时才使用 `username/password` 登录。
-3. 本次运行立即继续签到。
+3. 本次运行立即继续签到；接口被 WAF/网络故障阻断时，按 `BROWSER_CHECKIN_ENABLED` 决定是否切换浏览器完整流程。
 4. 凭据或真实名称发生变化时，生成 Runner 临时 JSON。
 5. 使用 `BUOY_SECRET_SYNC_TOKEN` 更新 `production/ANYROUTER_ACCOUNTS`。
 6. 清空 Runner 临时文件。

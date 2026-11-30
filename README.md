@@ -98,6 +98,8 @@ jobs:
           notify-triggers: failed,balance_changed,first_seen
           # 可选：账号之间的请求间隔秒数，默认 300，用于规避 WAF 频率控制
           account-delay-seconds: 300
+          # 可选：接口签到被 WAF/网络故障阻断时，改用完整浏览器会话兜底，默认 true
+          browser-checkin-enabled: true
           # ... 其他通知配置
 ```
 
@@ -157,10 +159,16 @@ jobs:
 
 #### 账号请求间隔与 WAF 频率控制
 
-AnyRouter 的阿里云 ESA WAF 会对短时间内的重复请求返回 HTTP 403 HTML（`Denied by http_ratelimit`）。
-Fork 工作流和 Composite Action 默认在账号之间等待 300 秒（`ACCOUNT_DELAY_SECONDS`，Composite Action 也可用
-`account-delay-seconds` 输入覆盖）；本地直接运行默认为 0。若仍触发 WAF，工具会把该账号归为
-`upstream_fault`、停止本次运行剩余请求，并在通知中说明，不会误报为账号凭据失效。
+AnyRouter 的阿里云 ESA WAF 会对短时间内的重复请求返回 HTTP 403 HTML（`Denied by http_ratelimit`），
+也可能返回 HTTP 200 HTML 的 JS 挑战页。Fork 工作流和 Composite Action 默认在账号之间等待 300 秒
+（`ACCOUNT_DELAY_SECONDS`，Composite Action 也可用 `account-delay-seconds` 输入覆盖）；本地直接运行默认为 0。
+
+接口签到因 WAF、鉴权或网络错误未完成时，内置工作流和 Composite Action 默认启用
+`BROWSER_CHECKIN_ENABLED=true`：为该账号启动一次隔离的 Playwright 浏览器，在真实登录页完成 WAF 校验后，
+由同一页面上下文登录、查询余额并签到。浏览器流程成功后，本次运行剩余账号直接复用浏览器流程，避免继续用
+httpx 撞击 WAF；浏览器流程也失败时，将该账号归为 `upstream_fault`，停止本次运行剩余请求，并在通知中说明，
+不会误报为账号凭据失效。该兜底要求账号配置同时包含 `username` 和 `password`；只保存 `access_token` /
+`new_api_has_session` 的账号无法使用。设置 `BROWSER_CHECKIN_ENABLED=false` 可完全关闭。
 
 > 兼容性说明：仓库内置的 Fork 工作流只加载 `ANYROUTER_ACCOUNTS`，并以它作为自动写回的唯一持久化目标；
 > 已经存储在 Environment 中的 `ANYROUTER_ACCOUNT_*` Secret 不会被该工作流读取。复合 Action 和本地运行仍支持
