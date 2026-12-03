@@ -594,3 +594,36 @@ class TestNotificationKit:
 			'',
 			'⚠️ 仅汇总已获取额度的 0/1 个账号；未获取：账号 A。',
 		]
+
+	def test_checkin_award_zero_is_not_treated_as_missing(self):
+		account = AccountResult(name='账号', status='success', quota=10.0, used=1.0, checkin_awarded=0.0)
+
+		assert account.checkin_awarded_display == '+$0.00'
+
+	def test_default_telegram_template_shows_checkin_awards(
+		self,
+		monkeypatch: pytest.MonkeyPatch,
+		clean_notification_env: None,
+	) -> None:
+		"""真实签到奖励应直接显示，避免用户误以为余额没有增长。"""
+		monkeypatch.setenv('TELEGRAM_NOTIF_CONFIG', '{"bot_token": "test_token", "chat_id": "123456"}')
+		kit = NotificationKit()
+		assert kit.telegram_config is not None
+		assert kit.telegram_config.template is not None
+		accounts = [
+			build_account_result(name='账号 A', quota=25.0, used=1.0, checkin_awarded=25.0),
+			build_account_result(name='账号 B', quota=30.0, used=2.0, checkin_awarded=25.0),
+			build_account_result(name='账号 C', quota=40.0, used=3.0, checkin_awarded=None),
+		]
+		context = kit._build_context_data(build_notification_data(accounts))
+
+		_, rendered_content = kit._render_template(kit.telegram_config.template, context)
+
+		assert rendered_content.splitlines() == [
+			'| 👤 账号 | 💵 签到前额度 | 📊 已用额度 | 🎁 签到奖励 |',
+			'| :--- | ---: | ---: | ---: |',
+			r'| 账号 A | \$25.00 | \$1.00 | +\$25.00 |',
+			r'| 账号 B | \$30.00 | \$2.00 | +\$25.00 |',
+			r'| 账号 C | \$40.00 | \$3.00 | — |',
+			r'| **🧮 合计** | **\$95.00** | **\$6.00** | **+\$50.00** |',
+		]

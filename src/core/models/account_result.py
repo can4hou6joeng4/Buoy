@@ -19,6 +19,9 @@ class AccountResult:
 	# 已使用余额，成功时才有
 	used: float | None = None
 
+	# 本次签到奖励（美元），仅真实签到成功时才有；已签到跳过时为 None
+	checkin_awarded: float | None = None
+
 	# 余额是否发生变化，None 表示获取余额失败无法判断，False 表示未变化或无历史数据
 	balance_changed: bool | None = None
 
@@ -55,3 +58,10 @@ class AccountResult:
 	def used_display(self) -> str:
 		"""已用额度的展示值，不混入本次消耗。"""
 		return f'${Decimal(str(self.used)):.2f}' if self.used is not None else '暂不可用'
+
+	@property
+	def checkin_awarded_display(self) -> str:
+		"""本次签到奖励的展示值；没有奖励时显示占位符。"""
+		if self.checkin_awarded is None:
+			return '—'
+		return f'+${Decimal(str(self.checkin_awarded)):.2f}'

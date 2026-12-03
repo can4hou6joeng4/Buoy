@@ -279,6 +279,8 @@ ANYROUTER_ACCOUNT_12427_ALICE='{"access_token": "new_token"}'  # ✅ 可添加�
   - [.env.test.example](.env.test.example) 中的简单示例
   - [自定义通知模板](#自定义通知模板)，展示自定义模板的使用方法，并展示了一些配置后的示例效果
 
+Telegram 表格在本次有真实签到时会在额度表追加 `🎁 签到奖励` 列，并将额度列标为「签到前额度」，直接显示每个账号本次获得的奖励，避免与余额变化混淆。
+
 您可以在 `Environment secrets` 中添加相应的敏感配置。如下图所示：
 <img src="/assets/github-env-notif-config-example.png" alt="环境变量配置示例" width="500" style="max-width: 100%;" />
 

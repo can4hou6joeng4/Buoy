@@ -202,6 +202,7 @@ class Application:
 				# 初始化结果变量
 				quota = None
 				used = None
+				checkin_awarded = None
 				balance_changed = None
 				prev_quota = None
 				prev_used = None
@@ -245,6 +246,10 @@ class Application:
 				if user_info and user_info.get('success'):
 					current_quota = user_info['quota']
 					current_used = user_info['used_quota']
+					# 签到响应中的 quota_awarded 是原始额度单位，通知统一使用美元
+					raw_award = user_info.get('checkin_awarded')
+					if isinstance(raw_award, (int, float)) and not isinstance(raw_award, bool):
+						checkin_awarded = round(raw_award / 500000, 2)
 
 					# 生成账号标识和余额 hash
 					account_key = self.balance_manager.generate_account_key(api_user)
@@ -320,6 +325,7 @@ class Application:
 					status=status,
 					quota=quota,
 					used=used,
+					checkin_awarded=checkin_awarded,
 					balance_changed=balance_changed,
 					first_seen=first_seen,
 					prev_quota=prev_quota,
@@ -494,6 +500,7 @@ class Application:
 					status=result.status,
 					quota=result.quota,
 					used=result.used,
+					checkin_awarded=result.checkin_awarded,
 					first_seen=result.first_seen,
 					error=result.error,
 				)
