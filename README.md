@@ -296,7 +296,9 @@ Telegram 表格在本次有真实签到时会在额度表追加 `🎁 签到奖�
 - `always`：总是发送
 - `never`：从不发送
 
-[默认配置](src/notif/trigger_manager.py#L11)为 `NOTIFY_TRIGGERS='failed,balance_changed,first_seen'`，即账号失败、任意账号余额变化、或新增账号首次建立余额基线时发送提醒；日常全部成功且余额无变化时不发送提醒。
+[默认配置](src/notif/trigger_manager.py#L11)为 `NOTIFY_TRIGGERS='failed,balance_changed,first_seen'`，即账号失败、任意账号余额变化、或新增账号首次建立余额基线时发送提醒。
+
+当所有账号均确认「今日已签到」且本次无需新签到时，跳过同日重复的成功通知，即使余额或已用额度发生变化，也不再重复发送 Telegram、邮件等提醒。判断使用站点返回的当天签到状态；到下一签到日重新执行签到后，恢复按上述触发器通知。部分账号失败、上游故障或签到状态尚未确认时仍按原规则处理；余额缓存与凭据写回照常执行。显式配置 `always` 仍会每次通知，`never` 仍优先禁止通知。
 
 Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，若未配置则回退到 `failed,balance_changed,first_seen`。您也可以在 Composite Action 中通过 `notify-triggers` 输入覆盖默认值。
 

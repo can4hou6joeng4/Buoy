@@ -27,6 +27,7 @@ class NotifyTriggerManager:
 		all_balance_changed: bool,
 		is_first_run: bool,
 		has_first_seen: bool = False,
+		all_already_checked_in: bool = False,
 	) -> bool:
 		"""
 		判断是否应该发送通知
@@ -38,6 +39,7 @@ class NotifyTriggerManager:
 			all_balance_changed: 是否所有账号都完成余额变化
 			has_first_seen: 是否有新增账号首次建立余额基线
 			is_first_run: 是否是首次运行（保留参数，供其他触发器扩展使用）
+			all_already_checked_in: 所有账号均成功且确认今天已签到，跳过重复成功通知
 
 		Returns:
 			是否应该发送通知
@@ -46,9 +48,12 @@ class NotifyTriggerManager:
 		if NotifyTrigger.NEVER in self.triggers:
 			return False
 
-		# always 会忽略其他条件
+		# always 显式要求每次通知，可用于排查通知链路。
 		if NotifyTrigger.ALWAYS in self.triggers:
 			return True
+
+		if all_already_checked_in:
+			return False
 
 		# 检查是否满足任一触发条件（OR 关系）
 		if NotifyTrigger.BALANCE_CHANGED in self.triggers:
@@ -113,6 +118,7 @@ class NotifyTriggerManager:
 		all_balance_changed: bool,
 		is_first_run: bool,
 		has_first_seen: bool = False,
+		all_already_checked_in: bool = False,
 	) -> list[str]:
 		"""
 		获取未发送通知时的原因列表
@@ -124,6 +130,7 @@ class NotifyTriggerManager:
 			all_balance_changed: 是否所有账号都完成余额变化
 			has_first_seen: 是否有新增账号首次建立余额基线
 			is_first_run: 是否是首次运行
+			all_already_checked_in: 所有账号均成功且确认今天已签到
 
 		Returns:
 			跳过通知的原因列表
@@ -133,6 +140,9 @@ class NotifyTriggerManager:
 		if NotifyTrigger.NEVER in self.triggers:
 			reasons.append('配置了 never 触发器')
 			return reasons
+
+		if all_already_checked_in and NotifyTrigger.ALWAYS not in self.triggers:
+			return ['今日所有账号已签到，跳过重复成功通知']
 
 		if NotifyTrigger.FAILED in self.triggers and not has_failed:
 			reasons.append('未出现失败账号')

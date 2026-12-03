@@ -102,6 +102,89 @@ class TestNotifyTriggerManager:
 
 		assert result is expected
 
+	@pytest.mark.parametrize('all_already_checked_in', [False, True])
+	@pytest.mark.parametrize(
+		'triggers,notify_when_already_checked_in',
+		[
+			(None, False),
+			('balance_changed', False),
+			('success', False),
+			('first_seen', False),
+			('success,failed,balance_changed,first_seen', False),
+			('always', True),
+			('always,success,balance_changed', True),
+			('never', False),
+			('never,always', False),
+			('never,always,success,balance_changed,first_seen', False),
+		],
+	)
+	def test_already_checked_in_suppression_and_overrides(
+		self,
+		monkeypatch: pytest.MonkeyPatch,
+		triggers: str | None,
+		notify_when_already_checked_in: bool,
+		all_already_checked_in: bool,
+	) -> None:
+		"""所有账号已签到时抑制普通成功通知，never 优先于 always 诊断覆盖。"""
+		if triggers is None:
+			monkeypatch.delenv('NOTIFY_TRIGGERS', raising=False)
+		else:
+			monkeypatch.setenv('NOTIFY_TRIGGERS', triggers)
+		manager = NotifyTriggerManager()
+
+		result = manager.should_notify(
+			has_success=True,
+			has_failed=False,
+			has_balance_changed=True,
+			all_balance_changed=False,
+			is_first_run=False,
+			has_first_seen=True,
+			all_already_checked_in=all_already_checked_in,
+		)
+
+		expected = notify_when_already_checked_in if all_already_checked_in else 'never' not in (triggers or '')
+		assert result is expected
+
+	@pytest.mark.parametrize('is_first_run', [False, True])
+	@pytest.mark.parametrize(
+		'triggers,expected_reasons',
+		[
+			(None, ['今日所有账号已签到，跳过重复成功通知']),
+			('success', ['今日所有账号已签到，跳过重复成功通知']),
+			('failed', ['今日所有账号已签到，跳过重复成功通知']),
+			('balance_changed', ['今日所有账号已签到，跳过重复成功通知']),
+			('first_seen', ['今日所有账号已签到，跳过重复成功通知']),
+			('success,failed,balance_changed,first_seen', ['今日所有账号已签到，跳过重复成功通知']),
+			('never', ['配置了 never 触发器']),
+			('never,always', ['配置了 never 触发器']),
+		],
+	)
+	def test_already_checked_in_skip_reason(
+		self,
+		monkeypatch: pytest.MonkeyPatch,
+		triggers: str | None,
+		expected_reasons: list[str],
+		is_first_run: bool,
+	) -> None:
+		"""去重原因固定且覆盖首次建档等普通原因，never 仍使用自身原因。"""
+		if triggers is None:
+			monkeypatch.delenv('NOTIFY_TRIGGERS', raising=False)
+		else:
+			monkeypatch.setenv('NOTIFY_TRIGGERS', triggers)
+		manager = NotifyTriggerManager()
+
+		reasons = manager.get_skip_reasons(
+			has_success=True,
+			has_failed=False,
+			has_balance_changed=not is_first_run,
+			all_balance_changed=not is_first_run,
+			is_first_run=is_first_run,
+			has_first_seen=is_first_run,
+			all_already_checked_in=True,
+		)
+
+		assert reasons == expected_reasons
+
 	def test_notify_reasons(self, monkeypatch: pytest.MonkeyPatch) -> None:
 		"""测试通知原因生成"""
 		monkeypatch.setenv('NOTIFY_TRIGGERS', 'success,failed,balance_changed')

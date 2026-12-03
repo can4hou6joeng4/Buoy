@@ -179,6 +179,7 @@ class Application:
 
 		# 为每个账号执行签到
 		success_count = 0
+		already_checked_in_count = 0
 		total_count = len(accounts)
 		account_results: list[AccountResult] = []  # 所有账号的结果
 		current_balance_hash_dict = {}  # 当前余额 hash 字典
@@ -223,6 +224,8 @@ class Application:
 
 				if success:
 					success_count += 1
+					if user_info is not None and user_info.get('checkin_already_done') is True:
+						already_checked_in_count += 1
 				elif account_upstream_fault:
 					# AnyRouter 服务端故障，与账号凭据无关，不记为账号失败
 					upstream_fault_count += 1
@@ -387,6 +390,14 @@ class Application:
 			and all(result.balance_changed is True for result in account_results)
 		)
 
+		# 由站点当天状态判断重复运行；所有账号均已签到时不再因余额变化重复通知。
+		all_already_checked_in = (
+			total_count > 0
+			and already_checked_in_count == total_count
+			and len(account_results) == total_count
+			and all(result.status == 'success' for result in account_results)
+		)
+
 		# 判断是否需要发送通知
 		is_first_run = last_balance_hash_dict is None
 		need_notify = self.notify_trigger_manager.should_notify(
@@ -396,6 +407,7 @@ class Application:
 			all_balance_changed=all_balance_changed,
 			is_first_run=is_first_run,
 			has_first_seen=has_any_first_seen,
+			all_already_checked_in=all_already_checked_in,
 		)
 		trigger_values = self.notify_trigger_manager.get_trigger_values()
 		decision_reasons = (
@@ -415,6 +427,7 @@ class Application:
 				all_balance_changed=all_balance_changed,
 				is_first_run=is_first_run,
 				has_first_seen=has_any_first_seen,
+				all_already_checked_in=all_already_checked_in,
 			)
 		)
 
