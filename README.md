@@ -46,11 +46,17 @@
 
 4. **启用 Actions**
   - 进入 `Actions` 选项卡
-  - 启用 Actions，工作流将每 6 小时自动运行一次
+  - 启用 Actions，工作流将按以下三个每日槽位自动运行，错开整点高峰并保留补跑机会：
+
+| 用途 | 北京时间（UTC+8） | UTC | Cron |
+| --- | --- | --- | --- |
+| 主运行 | 08:17 | 00:17 | `17 0 * * *` |
+| 补跑 | 12:43 | 04:43 | `43 4 * * *` |
+| 兜底 | 20:29 | 12:29 | `29 12 * * *` |
 
 > ⚠️ 关于签到时间的特别说明：
-> - Github Action 可能会[出现延迟](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，所以本定时只能满足 “当天一定会签到”，无法精准控制签到时间。
-> - AnyRouter 当前为每日签到一次，重复请求会返回“今日已签到”；本工具将其视为幂等成功。
+> - GitHub Actions 的计划任务可能[延迟或漏触发](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，无法保证准点或当天必定执行。错峰和冗余槽位只能降低漏签风险；必要时可在 Actions 页面通过 `Run workflow` 手动补跑。
+> - AnyRouter 当前为每日签到一次。每次运行先检查当天状态，已签到的账号跳过重复签到请求；所有账号均确认今日已签到时，默认不再重复发送成功通知。
 
 签到成功后将在 Summary 面板展示签到结果：
 
@@ -76,7 +82,9 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'  # 每隔 6 小时执行一次，或其他您需要的时间
+    - cron: '17 0 * * *'   # 北京时间 08:17，主运行
+    - cron: '43 4 * * *'   # 北京时间 12:43，补跑
+    - cron: '29 12 * * *'  # 北京时间 20:29，兜底
   workflow_dispatch:
 
 jobs:
@@ -121,7 +129,7 @@ jobs:
 
 #### 凭据自动刷新（Fork 定时工作流）
 
-内置的 Fork 工作流仍负责每 6 小时执行签到。启用自动刷新后，正常情况下直接复用 `access_token`；
+内置的 Fork 工作流按上述三个每日槽位执行签到。启用自动刷新后，正常情况下直接复用 `access_token`；
 令牌过期时使用 `new_api_has_session` 静默刷新；登录会话也失效时才使用 `username/password` 重新登录。
 刷新成功后，本次运行立即继续签到，并把新的账号配置写回
 `production` 环境中的 `ANYROUTER_ACCOUNTS` Secret，供后续定时运行使用。
@@ -334,7 +342,7 @@ Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，�
   - 如果不配置，默认使用 `%Y-%m-%d %H:%M:%S`
   - 更多格式参考 [Python strftime 文档](https://docs.python.org/zh-cn/3/library/datetime.html#strftime-and-strptime-format-codes)
 
-> ⚠️ **注意**：GitHub Actions 的 Cron 定时任务始终使用 UTC 时区，`TZ` 环境变量只影响通知中显示的时间戳，不会改变定时任务的执行时间。
+> ⚠️ **注意**：本仓库的 Cron 定时任务按 UTC 时区解释，`TZ` 环境变量只影响通知中显示的时间戳，不会改变定时任务的执行时间。
 
 #### 自定义通知模板
 

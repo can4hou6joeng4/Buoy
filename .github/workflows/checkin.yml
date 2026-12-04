@@ -1,7 +1,10 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # Cron 使用 UTC；错开整点，并为每天签到保留两个冗余槽位。
+    - cron: '17 0 * * *'   # 北京时间 08:17，主运行
+    - cron: '43 4 * * *'   # 北京时间 12:43，补跑
+    - cron: '29 12 * * *'  # 北京时间 20:29，兜底
   workflow_dispatch:
 
 permissions:

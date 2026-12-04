@@ -556,7 +556,7 @@ class CheckinService:
 					'Referer': self.Config.URLs.PROFILE,
 				})  # fmt: skip
 
-				# 工作流每 6 小时触发一次。先读取当天签到状态，已签到时不再重复 POST，
+				# 同一天可能多次触发工作流。先读取当天签到状态，已签到时不再重复 POST，
 				# 可显著减少签到接口的请求次数；状态不明确时继续原 POST 流程。
 				preflight = await self._preflight_checkin_status(client, checkin_headers, account_name)
 				if preflight.action == 'already_done':
