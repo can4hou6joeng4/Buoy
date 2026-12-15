@@ -236,3 +236,30 @@ def test_refreshed_accounts_are_not_exported_when_prefix_overrides_exist(monkeyp
 
 	assert app._export_refreshed_accounts([{'username': 'test-user', 'password': 'test-password'}]) is False
 	assert target.exists() is False
+
+
+def test_disabled_account_is_isolated_but_preserved_on_export(monkeypatch, tmp_path):
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps(
+			[
+				{'name': 'isolated', 'username': 'u1', 'password': 'p1'},
+				{'name': 'active', 'username': 'u2', 'password': 'p2'},
+				{'name': 'flagged', 'username': 'u3', 'password': 'p3', 'disabled': True},
+			]
+		),
+	)
+	monkeypatch.setenv('ANYROUTER_DISABLED_ACCOUNTS', 'isolated')
+	app = Application()
+
+	accounts = app._load_accounts()
+
+	assert [account['name'] for account in accounts] == ['active']
+	assert [account['name'] for account in app.disabled_accounts] == ['isolated', 'flagged']
+
+	app.checkin_service.updated_accounts_count = 1
+	target = tmp_path / 'refreshed-accounts.json'
+	monkeypatch.setenv(CheckinService.Config.Env.REFRESHED_ACCOUNTS_FILE, str(target))
+	assert app._export_refreshed_accounts(accounts) is True
+	exported = json.loads(target.read_text(encoding='utf-8'))
+	assert [account['name'] for account in exported] == ['isolated', 'active', 'flagged']

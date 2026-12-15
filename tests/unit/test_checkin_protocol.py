@@ -91,12 +91,12 @@ class TestBearerAuthentication:
 
 	@pytest.mark.asyncio
 	async def test_refresh_cookie_without_password_can_still_silently_refresh(self):
-		"""只有 new_api_has_session 时也应允许静默刷新，不要求账号密码。"""
+		"""只有 new_api_refresh 时也应允许静默刷新，不要求账号密码。"""
 		service = CheckinService()
 		account = {
 			'name': 'cookie-only',
 			'api_user': '12345',
-			'cookies': {'new_api_has_session': 'session-cookie'},
+			'cookies': {'new_api_refresh': 'refresh-cookie', 'new_api_has_session': 'session-cookie'},
 		}
 
 		async def post_handler(*args, **kwargs):
@@ -118,20 +118,21 @@ class TestBearerAuthentication:
 
 	@pytest.mark.asyncio
 	async def test_expired_access_token_is_silently_refreshed_without_password_login(self):
-		"""有 new_api_has_session 时优先静默刷新，不应再触发账号密码登录。"""
+		"""有 new_api_refresh 时优先静默刷新，不应再触发账号密码登录。"""
 		service = CheckinService()
 		account = {
 			'name': 'silent-refresh',
 			'api_user': '12345',
 			'access_token': 'expired-token',
 			'access_expires_at': int(time.time()) - 10,
-			'cookies': {'new_api_has_session': 'session-cookie'},
+			'cookies': {'new_api_refresh': 'refresh-cookie', 'new_api_has_session': 'session-cookie'},
 			'username': 'test-user',
 			'password': 'test-password',
 		}
 
 		async def post_handler(*args, **kwargs):
 			if kwargs['url'] == service.Config.URLs.AUTH_REFRESH:
+				client.cookies.set('new_api_refresh', 'rotated-refresh')
 				client.cookies.set('new_api_has_session', 'rotated-session')
 				return build_auth_bundle_response()
 			return build_checkin_success_response()
@@ -145,7 +146,7 @@ class TestBearerAuthentication:
 		assert user_info is not None and user_info['success'] is True
 		assert fault is None
 		assert account['access_token'] == 'new-access-token'
-		assert account['cookies'] == {'new_api_has_session': 'rotated-session'}
+		assert account['cookies'] == {'new_api_refresh': 'rotated-refresh', 'new_api_has_session': 'rotated-session'}
 
 		requested_urls = [call.kwargs['url'] for call in client.post.await_args_list]
 		assert service.Config.URLs.AUTH_REFRESH in requested_urls
@@ -541,3 +542,29 @@ def test_refreshed_accounts_export_includes_token_fields():
 	}
 
 	assert json.loads(json.dumps(account)) == account
+
+
+
+class TestSessionLimit:
+	"""409 会话上限分类：不走浏览器兜底重复登录。"""
+
+	def test_is_session_limit_classification(self):
+		assert CheckinService._is_session_limit(409, 'AUTH_SESSION_LIMIT', '活跃登录会话数量已达上限')
+		assert CheckinService._is_session_limit(409, '', '活跃登录会话数量已达上限')
+		assert not CheckinService._is_session_limit(401, '', '密码错误')
+
+	@pytest.mark.asyncio
+	async def test_session_limit_reason_not_browser_eligible(self, monkeypatch):
+		monkeypatch.setenv(CheckinService.Config.Env.BROWSER_CHECKIN_ENABLED, 'true')
+		service = CheckinService()
+		info = {'success': False, 'error': '会话上限', 'reason': 'session_limit'}
+		with patch.object(service, '_check_in_with_browser', new=AsyncMock()) as browser_mock:
+			result = await service._try_browser_fallback(
+				{'username': 'u', 'password': 'p'},
+				'账号',
+				PrivacyHandler(show_sensitive_info=False, show_account_names=True),
+				info,
+				None,
+			)
+		assert result == (False, info, None)
+		browser_mock.assert_not_awaited()

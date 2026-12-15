@@ -18,6 +18,11 @@ from tools.logger import logger
 class CheckinService:
 	"""AnyRouter 签到服务"""
 
+	REFRESH_COOKIE = 'new_api_refresh'
+	SESSION_MARKER_COOKIE = 'new_api_has_session'
+	SESSION_COOKIE_NAMES = (REFRESH_COOKIE, SESSION_MARKER_COOKIE)
+	SESSION_LIMIT_MARKER = '会话上限'
+
 	class Config:
 		"""服务配置"""
 
@@ -31,6 +36,7 @@ class CheckinService:
 			API_BASE = f'{BASE}/api'
 			AUTH_LOGIN = f'{API_BASE}/user/login'
 			AUTH_REFRESH = f'{API_BASE}/user/auth/refresh'
+			SESSIONS_REVOKE_OTHERS = f'{API_BASE}/user/sessions/revoke-others'
 			USER_INFO = f'{API_BASE}/user/self'
 			CHECKIN = f'{API_BASE}/user/checkin'
 			CONSOLE = f'{BASE}/console'
@@ -40,6 +46,7 @@ class CheckinService:
 
 			ACCOUNTS_KEY = 'ANYROUTER_ACCOUNTS'
 			ACCOUNT_PREFIX = 'ANYROUTER_ACCOUNT_'
+			DISABLED_ACCOUNTS = 'ANYROUTER_DISABLED_ACCOUNTS'
 			SHOW_SENSITIVE_INFO = 'SHOW_SENSITIVE_INFO'
 			SHOW_ACCOUNT_NAMES = 'SHOW_ACCOUNT_NAMES'
 			REPO_VISIBILITY = 'REPO_VISIBILITY'
@@ -406,7 +413,7 @@ class CheckinService:
 
 		user_cookies = self._parse_cookies(account_info.get('cookies', {}))
 		has_login_credentials = bool(account_info.get('username') and account_info.get('password'))
-		has_refresh_cookie = bool(user_cookies.get('new_api_has_session'))
+		has_refresh_cookie = bool(user_cookies.get(self.REFRESH_COOKIE))
 		access_token = self._get_valid_access_token(account_info)
 		has_stored_auth = bool(access_token or user_cookies)
 
@@ -500,6 +507,8 @@ class CheckinService:
 						)
 					if refresh_error:
 						logger.error(refresh_error, account_name=account_name)
+						if self.SESSION_LIMIT_MARKER in refresh_error:
+							return False, {'success': False, 'error': refresh_error, 'reason': 'session_limit'}, None
 						return await self._try_browser_fallback(
 							account_info,
 							account_name,
@@ -992,6 +1001,15 @@ class CheckinService:
 					fault = self._mark_waf_blocked(f'HTTP {login_status}')
 					logger.warning(f'上游服务故障 - {fault.message}', account_name=account_name)
 					return False, None, fault
+				if login_status == 409:
+					try:
+						_err = json.loads(login_text)
+					except json.JSONDecodeError:
+						_err = {}
+					code = str(_err.get('code') or '') if isinstance(_err, dict) else ''
+					message = str(_err.get('message') or '') if isinstance(_err, dict) else ''
+					if self._is_session_limit(login_status, code, message):
+						return False, {'success': False, 'error': f'{self.SESSION_LIMIT_MARKER}：浏览器登录被拒 HTTP 409 {code} {message}'.strip(), 'reason': 'session_limit'}, None
 				if login_status != 200:
 					if isinstance(login_status, int) and login_status >= 500:
 						fault = self.UpstreamFault(
@@ -1046,14 +1064,20 @@ class CheckinService:
 						'reason': 'browser_error',
 					}, None
 
-				session_cookie = await self._get_browser_cookie(context, 'new_api_has_session')
-				if session_cookie:
-					bundle['session_cookie'] = session_cookie
-				else:
-					logger.warning(
-						'浏览器登录未签发 new_api_has_session cookie，下次运行将回退到账号密码登录',
-						tag='凭据',
-					)
+				bundle['cookies'] = {}
+				for _name in self.SESSION_COOKIE_NAMES:
+					_val = await self._get_browser_cookie(context, _name)
+					if _val:
+						bundle['cookies'][_name] = _val
+				if not bundle['cookies'].get(self.REFRESH_COOKIE):
+					logger.warning('浏览器登录未签发 new_api_refresh cookie，下次运行将回退到账号密码登录', tag='凭据')
+				try:
+					_revoke_headers = {'Authorization': f"Bearer {bundle['access_token']}", 'X-Requested-With': 'XMLHttpRequest'}
+					if bundle.get('session_id'):
+						_revoke_headers['X-Auth-Session'] = str(bundle['session_id'])
+					await self._browser_fetch(page, '/api/user/sessions/revoke-others', {'method': 'POST', 'headers': _revoke_headers})
+				except Exception:
+					logger.warning('浏览器撤销其他登录会话失败，不阻断签到', tag='凭据')
 				self._apply_auth_bundle(account_info, bundle)
 				self.refreshed_credentials_count += 1
 				self._mark_account_updated(account_info)
@@ -1518,13 +1542,52 @@ class CheckinService:
 			pass
 		return ''
 
+
+	@classmethod
+	def _error_detail(cls, response: Any) -> tuple[str, str]:
+		"""脱敏提取响应 code/message（截断、去换行），供 409 等分类。"""
+		code = message = ''
+		try:
+			result = response.json()
+		except Exception:
+			result = None
+		if isinstance(result, dict):
+			code = str(result.get('code') or '')
+			message = str(result.get('message') or '')
+		clean = lambda v: re.sub(r'\s+', ' ', v).strip()[:160]
+		return clean(code), clean(message)
+
+	@classmethod
+	def _is_session_limit(cls, status: Any, code: str, message: str) -> bool:
+		text = f'{code} {message}'.upper()
+		return status == 409 and any(k in text for k in ('SESSION_LIMIT', 'ISSUANCE_LIMIT', '会话数量', '会话上限', '活跃登录会话')) or 'AUTH_SESSION_LIMIT' in text or 'AUTH_SESSION_ISSUANCE_LIMIT' in text
+
+	def _collect_session_cookies(self, client: Any) -> dict[str, str]:
+		return {n: v for n in self.SESSION_COOKIE_NAMES if (v := self._get_cookie_value(client, n))}
+
+	async def _revoke_other_sessions(self, client: Any, bundle: dict[str, Any]) -> None:
+		"""密码新建会话后撤销历史累积会话；失败只告警不阻断签到。"""
+		headers = self._build_api_headers(bundle.get('access_token'))
+		if bundle.get('session_id'):
+			headers['X-Auth-Session'] = str(bundle['session_id'])
+		try:
+			response = await client.post(url=self.Config.URLs.SESSIONS_REVOKE_OTHERS, headers=headers, timeout=30)
+		except Exception as exc:
+			logger.warning(f'撤销其他登录会话失败（{type(exc).__name__}），不阻断签到', tag='凭据')
+			return
+		if getattr(response, 'status_code', None) == 200:
+			logger.info('已撤销其他登录会话，保留当前会话', tag='凭据')
+		else:
+			code, message = self._error_detail(response)
+			logger.warning(f'撤销其他登录会话返回 HTTP {response.status_code} {code} {message}，不阻断签到', tag='凭据')
+
 	async def _refresh_account_credentials(
 		self,
 		client: httpx.AsyncClient,
 		account_info: dict[str, Any],
 	) -> tuple[str | None, UpstreamFault | None]:
 		"""刷新访问令牌（优先静默刷新，失败后回退账号密码登录）；成功时原地更新账号。"""
-		bundle, refresh_error, refresh_fault = await self._refresh_access_token(client)
+		bundle, refresh_error, refresh_fault = await self._refresh_access_token(client, account_info)
 		if refresh_fault:
 			return None, refresh_fault
 		if bundle:
@@ -1566,7 +1629,11 @@ class CheckinService:
 			return None, self._mark_waf_blocked(f'HTTP {response.status_code}')
 
 		if response.status_code != 200:
-			return f'自动刷新账号凭据失败：登录接口返回 HTTP {response.status_code}', None
+			code, message = self._error_detail(response)
+			detail = ' '.join(x for x in (code, message) if x)
+			if self._is_session_limit(response.status_code, code, message):
+				return f'{self.SESSION_LIMIT_MARKER}：登录被拒 HTTP 409 {detail}；需撤销其他会话或重置密码，不再重试登录', None
+			return f'自动刷新账号凭据失败：登录接口返回 HTTP {response.status_code} {detail}'.strip(), None
 
 		try:
 			result = response.json()
@@ -1583,15 +1650,10 @@ class CheckinService:
 		if not bundle:
 			return '自动刷新账号凭据失败：登录响应缺少访问令牌或用户 ID', None
 
-		session_cookie = self._get_cookie_value(client, 'new_api_has_session')
-		if session_cookie:
-			bundle['session_cookie'] = session_cookie
-		else:
-			logger.warning(
-				'登录响应未签发 new_api_has_session cookie，下次运行将回退到账号密码登录',
-				tag='凭据',
-			)
-
+		bundle['cookies'] = self._collect_session_cookies(client)
+		if not bundle['cookies'].get(self.REFRESH_COOKIE):
+			logger.warning('登录响应未签发 new_api_refresh cookie，下次运行将回退到账号密码登录', tag='凭据')
+		await self._revoke_other_sessions(client, bundle)
 		self._apply_auth_bundle(account_info, bundle)
 		self.refreshed_credentials_count += 1
 		self._mark_account_updated(account_info)
@@ -1601,12 +1663,16 @@ class CheckinService:
 	async def _refresh_access_token(
 		self,
 		client: httpx.AsyncClient,
+		account_info: dict[str, Any] | None = None,
 	) -> tuple[dict[str, Any] | None, str | None, UpstreamFault | None]:
-		"""使用 HttpOnly 登录会话静默换取新的访问令牌。"""
-		if not self._get_cookie_value(client, 'new_api_has_session'):
+		"""使用 HttpOnly new_api_refresh 静默换取新的访问令牌。"""
+		if not self._get_cookie_value(client, self.REFRESH_COOKIE):
 			return None, None, None
 
 		headers = self._build_api_headers()
+		sid = (account_info or {}).get('auth_session_id')
+		if sid:
+			headers['X-Auth-Session'] = str(sid)
 		headers.update({
 			'Referer': self.Config.URLs.PROFILE,
 			'X-Requested-With': 'XMLHttpRequest',
@@ -1629,7 +1695,8 @@ class CheckinService:
 		if response.status_code in (401, 403):
 			return None, '登录会话已失效', None
 		if response.status_code != 200:
-			return None, f'静默刷新返回 HTTP {response.status_code}', None
+			code, message = self._error_detail(response)
+			return None, f'静默刷新返回 HTTP {response.status_code} {code} {message}'.strip(), None
 
 		try:
 			result = response.json()
@@ -1646,9 +1713,7 @@ class CheckinService:
 		if not bundle:
 			return None, '静默刷新响应缺少访问令牌或用户 ID', None
 
-		session_cookie = self._get_cookie_value(client, 'new_api_has_session')
-		if session_cookie:
-			bundle['session_cookie'] = session_cookie
+		bundle['cookies'] = self._collect_session_cookies(client)
 		return bundle, None, None
 
 	def _parse_auth_bundle(self, result: Any) -> dict[str, Any] | None:
@@ -1672,7 +1737,10 @@ class CheckinService:
 		if not api_user:
 			return None
 
+		session = data.get('session') if isinstance(data.get('session'), dict) else {}
+		sid = data.get('session_id') or data.get('sid') or session.get('id') or session.get('sid')
 		return {
+			'session_id': str(sid).strip() if sid else None,
 			'access_token': token.strip(),
 			'access_expires_at': data.get('access_expires_at'),
 			'api_user': api_user,
@@ -1692,12 +1760,12 @@ class CheckinService:
 
 		account_info['api_user'] = bundle['api_user']
 
-		session_cookie = bundle.get('session_cookie')
-		if session_cookie:
-			account_info['cookies'] = {'new_api_has_session': session_cookie}
-		else:
-			# 登录/刷新已成功，旧 cookie 不应继续写回账号配置
-			account_info['cookies'] = {}
+		cookies = bundle.get('cookies') or {}
+		if bundle.get('session_cookie') and not cookies:
+			cookies = {'new_api_has_session': bundle['session_cookie']}
+		account_info['cookies'] = dict(cookies)
+		if bundle.get('session_id'):
+			account_info['auth_session_id'] = bundle['session_id']
 
 	def _purge_stale_cookies(self, client: Any) -> None:
 		"""只保留 WAF cookies 与新版登录会话，移除已失效的旧版 cookie。"""
@@ -1705,7 +1773,7 @@ class CheckinService:
 		if cookies is None:
 			return
 
-		keep = set(self.Config.WAF.COOKIE_NAMES) | {'new_api_has_session'}
+		keep = set(self.Config.WAF.COOKIE_NAMES) | set(self.SESSION_COOKIE_NAMES)
 		try:
 			cookie_names = list(cookies.keys())
 		except TypeError:
