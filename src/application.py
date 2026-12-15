@@ -880,7 +880,7 @@ class Application:
 			f'   例如：{CheckinService.Config.Env.ACCOUNT_PREFIX}ALICE',
 			'{',
 			'  "name": "Alice",',
-			'  "cookies": {"new_api_has_session": "登录会话 cookie"},',
+			'  "cookies": {"new_api_refresh": "刷新 cookie", "new_api_has_session": "会话标记"},',
 			'  "access_token": "访问令牌（可选）",',
 			'  "api_user": "your_api_user"',
 			'}',

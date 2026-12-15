@@ -19,6 +19,8 @@ LOGIN_PAGE_URL = f'{BASE_URL}/login'
 PROFILE_URL = f'{BASE_URL}/profile'
 LOGIN_API_URL = f'{BASE_URL}/api/user/login'
 USER_INFO_URL = f'{BASE_URL}/api/user/self'
+REVOKE_OTHERS_URL = f'{BASE_URL}/api/user/sessions/revoke-others'
+SESSION_COOKIE_NAMES = ('new_api_refresh', 'new_api_has_session')
 DEFAULT_OUTPUT = Path('anyrouter-refreshed-accounts.json')
 WAF_COOKIE_NAMES = ('acw_tc', 'cdn_sec_tc', 'acw_sc__v2')
 WAF_BLOCK_MARKERS = (
@@ -142,7 +144,10 @@ def parse_auth_bundle(payload: dict[str, Any]) -> dict[str, Any]:
 	if not isinstance(token, str) or not token.strip() or api_user is None:
 		raise CredentialRefreshError('登录响应缺少访问令牌或用户 ID')
 
+	session = data.get('session') if isinstance(data.get('session'), dict) else {}
+	sid = data.get('session_id') or data.get('sid') or session.get('id') or session.get('sid')
 	return {
+		'session_id': str(sid).strip() if sid else None,
 		'access_token': token.strip(),
 		'access_expires_at': data.get('access_expires_at'),
 		'api_user': str(api_user).strip(),
@@ -189,7 +194,14 @@ async def refresh_account(
 		if is_waf_block_response(response):
 			raise CredentialRefreshError(f'账号 {index} 触发 WAF 频率限制（HTTP {response.status_code}），请稍后重试')
 		if response.status_code != 200:
-			raise CredentialRefreshError(f'账号 {index} 登录接口返回 HTTP {response.status_code}')
+			try:
+				_err = response.json()
+			except Exception:
+				_err = {}
+			code = str(_err.get('code') or '') if isinstance(_err, dict) else ''
+			msg = str(_err.get('message') or '').replace('\n', ' ')[:160] if isinstance(_err, dict) else ''
+			label = '会话上限：' if response.status_code == 409 and ('SESSION' in code.upper() or '会话' in msg) else ''
+			raise CredentialRefreshError(f'账号 {index} {label}登录接口返回 HTTP {response.status_code} {code} {msg}'.strip())
 		try:
 			login_payload = response.json()
 		except json.JSONDecodeError as exc:
@@ -203,12 +215,16 @@ async def refresh_account(
 		except CredentialRefreshError as exc:
 			raise CredentialRefreshError(f'账号 {index} {exc}') from exc
 
-		session = next(
-			(cookie.value for cookie in client.cookies.jar if cookie.name == 'new_api_has_session'),
-			'',
-		)
-		if not session:
-			raise CredentialRefreshError(f'账号 {index} 登录响应缺少 new_api_has_session cookie')
+		cookies = {c.name: c.value for c in client.cookies.jar if c.name in SESSION_COOKIE_NAMES and c.value}
+		if not cookies.get('new_api_refresh'):
+			raise CredentialRefreshError(f'账号 {index} 登录响应缺少 new_api_refresh cookie')
+		try:
+			_rh = build_headers(bundle['access_token'])
+			if bundle.get('session_id'):
+				_rh['X-Auth-Session'] = bundle['session_id']
+			await client.post(REVOKE_OTHERS_URL, headers=_rh)
+		except Exception:
+			pass
 
 		self_response = await client.get(USER_INFO_URL, headers=build_headers(bundle['access_token']))
 		if is_waf_block_response(self_response):
@@ -229,10 +245,12 @@ async def refresh_account(
 			'name': select_account_name(user_data, str(account['username'])),
 			'username': account['username'],
 			'password': account['password'],
-			'cookies': {'new_api_has_session': session},
+			'cookies': cookies,
 			'api_user': bundle['api_user'],
 			'access_token': bundle['access_token'],
 		}
+		if bundle.get('session_id'):
+			updated_account['auth_session_id'] = bundle['session_id']
 		if bundle.get('access_expires_at') is not None:
 			updated_account['access_expires_at'] = bundle['access_expires_at']
 		return updated_account

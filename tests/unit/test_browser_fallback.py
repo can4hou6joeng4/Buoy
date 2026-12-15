@@ -54,7 +54,17 @@ def build_browser_harness(evaluate_results, cookies=None):
 	page.goto = AsyncMock()
 	page.wait_for_selector = AsyncMock()
 	page.wait_for_timeout = AsyncMock()
-	page.evaluate = AsyncMock(side_effect=evaluate_results)
+	_results = iter(evaluate_results)
+
+	async def _evaluate(_script, arg=None):
+		if arg and 'revoke-others' in str(arg.get('url', '')):
+			return {'status': 200, 'text': '{"success":true}'}
+		result = next(_results)
+		if isinstance(result, Exception):
+			raise result
+		return result
+
+	page.evaluate = AsyncMock(side_effect=_evaluate)
 
 	if cookies is None:
 		cookies = [
@@ -62,6 +72,7 @@ def build_browser_harness(evaluate_results, cookies=None):
 			{'name': 'cdn_sec_tc', 'value': 'waf'},
 			{'name': 'acw_sc__v2', 'value': 'waf'},
 			{'name': 'new_api_has_session', 'value': 'session-cookie'},
+			{'name': 'new_api_refresh', 'value': 'refresh-cookie'},
 		]
 
 	context = MagicMock()
@@ -288,21 +299,22 @@ class TestBrowserFlow:
 		assert user_info['checkin_awarded'] == 500_000.0
 		assert account['access_token'] == 'browser-token'
 		assert account['api_user'] == '999'
-		assert account['cookies'] == {'new_api_has_session': 'session-cookie'}
+		assert account['cookies'] == {'new_api_refresh': 'refresh-cookie', 'new_api_has_session': 'session-cookie'}
 		assert account['name'] == 'browser-name'
 		assert service.refreshed_credentials_count == 1
 		assert service.updated_accounts_count == 1
 
 		calls = page.evaluate.await_args_list
-		assert len(calls) == 4, '应依次调用登录、用户信息、签到状态、签到四个接口'
+		assert len(calls) == 5, '应依次调用登录、撤销其他会话、用户信息、签到状态、签到'
 		login_arg = calls[0].args[1]
 		assert login_arg['url'] == '/api/user/login?turnstile='
 		assert login_arg['options']['method'] == 'POST'
 		assert 'username' in json.loads(login_arg['options']['body'])
-		status_arg = calls[2].args[1]
+		assert calls[1].args[1]['url'] == '/api/user/sessions/revoke-others'
+		status_arg = calls[3].args[1]
 		assert status_arg['url'] == service.Config.URLs.CHECKIN
 		assert 'method' not in status_arg['options'], '状态预检必须是 GET'
-		checkin_arg = calls[3].args[1]
+		checkin_arg = calls[4].args[1]
 		assert checkin_arg['url'] == service.Config.URLs.CHECKIN
 		assert checkin_arg['options']['method'] == 'POST'
 		assert checkin_arg['options']['headers']['Authorization'] == 'Bearer browser-token'
@@ -327,8 +339,8 @@ class TestBrowserFlow:
 		assert success is True
 		assert fault is None
 		assert user_info is not None and user_info['checkin_already_done'] is True
-		assert page.evaluate.await_count == 3
-		status_arg = page.evaluate.await_args_list[2].args[1]
+		assert page.evaluate.await_count == 4
+		status_arg = page.evaluate.await_args_list[3].args[1]
 		assert status_arg['url'] == service.Config.URLs.CHECKIN
 		assert 'method' not in status_arg['options']
 
@@ -354,7 +366,7 @@ class TestBrowserFlow:
 		assert success is False
 		assert fault is None
 		assert user_info is not None and user_info['checkin_inactive'] is True
-		assert page.evaluate.await_count == 3
+		assert page.evaluate.await_count == 4
 
 	@pytest.mark.asyncio
 	async def test_preflight_timeout_falls_through_to_post(self):
@@ -378,8 +390,8 @@ class TestBrowserFlow:
 		assert fault is None
 		assert user_info is not None and user_info['checkin_awarded'] == 500_000.0
 		assert service.waf_blocked is False
-		assert page.evaluate.await_count == 4
-		checkin_arg = page.evaluate.await_args_list[3].args[1]
+		assert page.evaluate.await_count == 5
+		checkin_arg = page.evaluate.await_args_list[4].args[1]
 		assert checkin_arg['options']['method'] == 'POST'
 
 	@pytest.mark.asyncio
