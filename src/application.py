@@ -49,6 +49,8 @@ class Application:
 		self.notification_kit = NotificationKit()
 		self.github_reporter = GitHubReporter(self.privacy_handler)
 		self.has_prefix_account_configs = False
+		self.disabled_accounts: list[dict[str, Any]] = []
+		self._export_accounts: list[dict[str, Any]] | None = None
 
 	@staticmethod
 	def _get_account_delay_seconds() -> int:
@@ -103,7 +105,9 @@ class Application:
 			logger.error('刷新凭据导出目录不存在，无法持久化到 GitHub Actions', tag='凭据')
 			return False
 
-		payload = json.dumps(accounts, ensure_ascii=False, separators=(',', ':'))
+		# 隔离账号不参与签到，但写回时必须原样保留，避免从 Secret 中丢失。
+		export_accounts = self._export_accounts if self._export_accounts is not None else accounts
+		payload = json.dumps(export_accounts, ensure_ascii=False, separators=(',', ':'))
 		flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, 'O_NOFOLLOW', 0)
 
 		try:
@@ -656,7 +660,32 @@ class Application:
 		# 5. 验证并过滤无效账号
 		accounts = self._filter_valid_accounts(accounts)
 
-		return accounts
+		# 6. 隔离被禁用的账号：不参与签到/登录，写回时原样保留
+		self._export_accounts = accounts
+		active_accounts, self.disabled_accounts = self._partition_disabled_accounts(accounts)
+		for account in self.disabled_accounts:
+			logger.info(f'账号 "{account.get("name", "未命名")}" 已隔离，本次不执行签到')
+		return active_accounts
+
+	@staticmethod
+	def _disabled_account_names() -> set[str]:
+		"""读取 ANYROUTER_DISABLED_ACCOUNTS（逗号分隔的账号 name）。"""
+		value = os.getenv(CheckinService.Config.Env.DISABLED_ACCOUNTS, '')
+		return {name.strip() for name in value.split(',') if name.strip()}
+
+	def _partition_disabled_accounts(
+		self, accounts: list[dict[str, Any]]
+	) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+		"""按环境变量名单或账号 disabled=true 字段拆分活动/隔离账号。"""
+		disabled_names = self._disabled_account_names()
+		active: list[dict[str, Any]] = []
+		disabled: list[dict[str, Any]] = []
+		for account in accounts:
+			if account.get('disabled') is True or account.get('name') in disabled_names:
+				disabled.append(account)
+			else:
+				active.append(account)
+		return active, disabled
 
 	def _apply_prefix_overrides(
 		self,

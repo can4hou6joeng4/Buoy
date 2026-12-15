@@ -28,6 +28,9 @@ jobs:
       TIMESTAMP_FORMAT: ${{ secrets.TIMESTAMP_FORMAT }}
       # 账号配置
       ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
+      # 隔离账号（逗号分隔 name）：不参与签到/登录，写回时原样保留。
+      # bobochang 于 2026-12-15 因活跃登录会话达上限（HTTP 409）隔离，待旧会话过期后移除。
+      ANYROUTER_DISABLED_ACCOUNTS: ${{ vars.ANYROUTER_DISABLED_ACCOUNTS || 'bobochang' }}
       # 账号之间的请求间隔，降低触发 AnyRouter WAF 频率控制的概率（默认 300 秒）
       ACCOUNT_DELAY_SECONDS: ${{ vars.ACCOUNT_DELAY_SECONDS || '300' }}
       # 接口签到被 WAF/网络故障阻断时，是否改用完整浏览器会话兜底（默认开启）
