@@ -4,6 +4,7 @@ import math
 import os
 import re
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -666,13 +667,29 @@ class CheckinService:
 					# 如果不是 JSON 响应，检查是否包含成功标识
 					if 'success' in self._read_response_text(response).lower():
 						logger.success('签到成功!', account_name)
-						return True, user_info, None
+						return await self._refresh_balance_after_checkin(
+							(True, user_info, None),
+							account_name,
+							lambda: self._get_user_info(
+								client=client,
+								headers=headers,
+								privacy_handler=privacy_handler,
+							),
+						)
 
 					# 签到失败
 					logger.error('签到失败 - 无效响应格式', account_name)
 					return False, user_info, None
 
-				return self._handle_checkin_result(result, user_info, account_name)
+				return await self._refresh_balance_after_checkin(
+					self._handle_checkin_result(result, user_info, account_name),
+					account_name,
+					lambda: self._get_user_info(
+						client=client,
+						headers=headers,
+						privacy_handler=privacy_handler,
+					),
+				)
 
 			except (httpx.TimeoutException, httpx.RequestError) as e:
 				logger.error(
@@ -758,6 +775,49 @@ class CheckinService:
 
 		logger.error(f'签到失败 - {error_msg}', account_name)
 		return False, user_info, None
+
+	async def _refresh_balance_after_checkin(
+		self,
+		result: tuple[bool, dict[str, Any] | None, UpstreamFault | None],
+		account_name: str,
+		refresh_user_info: Callable[[], Awaitable[dict[str, Any]]],
+	) -> tuple[bool, dict[str, Any] | None, UpstreamFault | None]:
+		"""真实签到成功后刷新余额；刷新失败不覆盖已确认的签到结果。"""
+		success, user_info, fault = result
+		if not success or fault is not None:
+			return result
+		if isinstance(user_info, dict) and user_info.get('checkin_already_done') is True:
+			return result
+
+		try:
+			refreshed_user_info = await refresh_user_info()
+		except Exception as exc:
+			logger.warning(
+				f'签到后余额刷新失败，沿用签到前余额快照：{type(exc).__name__}: {str(exc)[:80]}',
+				tag='余额',
+				account_name=account_name,
+			)
+			return result
+
+		if not isinstance(refreshed_user_info, dict) or refreshed_user_info.get('success') is not True:
+			if isinstance(refreshed_user_info, dict) and refreshed_user_info.get('reason') == 'waf_rate_limited':
+				self._waf_blocked = True
+				self._waf_cookies_cache = None
+			error = refreshed_user_info.get('error') if isinstance(refreshed_user_info, dict) else '用户信息响应格式异常'
+			logger.warning(
+				f'签到后余额刷新失败，沿用签到前余额快照：{error or "未知错误"}',
+				tag='余额',
+				account_name=account_name,
+			)
+			return result
+
+		refreshed = refreshed_user_info.copy()
+		if isinstance(user_info, dict):
+			for key, value in user_info.items():
+				if key.startswith('checkin_'):
+					refreshed[key] = value
+		logger.info('签到后余额已刷新', tag='余额', account_name=account_name)
+		return success, refreshed, fault
 
 	@staticmethod
 	def _is_valid_quota_award(value: Any) -> bool:
@@ -1219,7 +1279,19 @@ class CheckinService:
 						'reason': 'browser_error',
 					}, None
 
-				return self._handle_checkin_result(checkin_result, user_info, account_name)
+				async def refresh_browser_user_info() -> dict[str, Any]:
+					refreshed_payload = await self._browser_fetch(
+						page,
+						'/api/user/self',
+						{'headers': {'Authorization': f'Bearer {access_token}'}},
+					)
+					return self._parse_browser_user_info(refreshed_payload, privacy_handler)
+
+				return await self._refresh_balance_after_checkin(
+					self._handle_checkin_result(checkin_result, user_info, account_name),
+					account_name,
+					refresh_browser_user_info,
+				)
 
 		except Exception as exc:
 			return self._classify_browser_exception(exc, account_name)

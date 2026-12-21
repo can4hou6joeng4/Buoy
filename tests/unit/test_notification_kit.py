@@ -620,7 +620,7 @@ class TestNotificationKit:
 		_, rendered_content = kit._render_template(kit.telegram_config.template, context)
 
 		assert rendered_content.splitlines() == [
-			'| 👤 账号 | 💵 签到前额度 | 📊 已用额度 | 🎁 签到奖励 |',
+			'| 👤 账号 | 💵 签到后额度 | 📊 已用额度 | 🎁 签到奖励 |',
 			'| :--- | ---: | ---: | ---: |',
 			r'| 账号 A | \$25.00 | \$1.00 | +\$25.00 |',
 			r'| 账号 B | \$30.00 | \$2.00 | +\$25.00 |',

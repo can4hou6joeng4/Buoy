@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from notif import NotifyTrigger, NotifyTriggerManager
@@ -10,7 +12,10 @@ class TestNotifyTriggerManager:
 		'env_value,expected_triggers',
 		[
 			# 测试默认值（未配置）
-			(None, {NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN}),
+			(
+				None,
+				{NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN, NotifyTrigger.SUCCESS},
+			),
 			# 测试单个触发器
 			('always', {NotifyTrigger.ALWAYS}),
 			('first_seen', {NotifyTrigger.FIRST_SEEN}),
@@ -19,9 +24,15 @@ class TestNotifyTriggerManager:
 			# 测试带空格
 			(' success , balance_changed ', {NotifyTrigger.SUCCESS, NotifyTrigger.BALANCE_CHANGED}),
 			# 测试无效触发器（使用默认值）
-			('invalid', {NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN}),
+			(
+				'invalid',
+				{NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN, NotifyTrigger.SUCCESS},
+			),
 			# 测试空字符串（使用默认值）
-			('', {NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN}),
+			(
+				'',
+				{NotifyTrigger.FAILED, NotifyTrigger.BALANCE_CHANGED, NotifyTrigger.FIRST_SEEN, NotifyTrigger.SUCCESS},
+			),
 			# 测试大小写不敏感
 			('ALWAYS', {NotifyTrigger.ALWAYS}),
 			('Success,Failed', {NotifyTrigger.SUCCESS, NotifyTrigger.FAILED}),
@@ -43,6 +54,33 @@ class TestNotifyTriggerManager:
 
 		manager = NotifyTriggerManager()
 		assert manager.triggers == expected_triggers
+
+	def test_default_triggers_notify_on_real_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
+		monkeypatch.delenv('NOTIFY_TRIGGERS', raising=False)
+		manager = NotifyTriggerManager()
+
+		result = manager.should_notify(
+			has_success=True,
+			has_failed=False,
+			has_balance_changed=False,
+			all_balance_changed=False,
+			is_first_run=False,
+			has_first_seen=False,
+			all_already_checked_in=False,
+		)
+
+		assert result is True
+
+	def test_distribution_defaults_match_runtime(self) -> None:
+		defaults = 'failed,balance_changed,first_seen,success'
+		repo_root = Path(__file__).resolve().parents[2]
+		action = (repo_root / 'action.yml').read_text(encoding='utf-8')
+		workflow = (repo_root / '.github/workflows/checkin.yml').read_text(encoding='utf-8')
+
+		assert {trigger.value for trigger in NotifyTriggerManager.DEFAULT_TRIGGERS} == set(defaults.split(','))
+		assert f'default: {defaults}' in action
+		assert 'notify_triggers:' in workflow
+		assert f"inputs.notify_triggers || vars.NOTIFY_TRIGGERS || '{defaults}'" in workflow
 
 	@pytest.mark.parametrize(
 		'triggers,has_success,has_failed,has_balance_changed,all_balance_changed,is_first_run,has_first_seen,expected',

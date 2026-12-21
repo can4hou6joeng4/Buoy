@@ -80,8 +80,8 @@ async def test_expired_session_refreshes_credentials_and_continues_checkin():
 	assert user_info is not None and user_info['success'] is True
 	assert user_info['checkin_awarded'] == 500000
 	assert fault is None
-	# 两次 /api/user/self（刷新前 401、刷新后成功）+ 一次签到状态预检
-	assert get_count == 3
+	# 三次 /api/user/self（刷新前 401、刷新后成功、签到后刷新）+ 一次签到状态预检
+	assert get_count == 4
 	assert service.refreshed_credentials_count == 1
 	assert service.updated_accounts_count == 1
 	assert account['api_user'] == '12345'

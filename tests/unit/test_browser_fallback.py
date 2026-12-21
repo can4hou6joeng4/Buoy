@@ -23,12 +23,15 @@ def build_auth_bundle_text(token: str = 'browser-token') -> str:
 	})
 
 
-def build_user_info_text() -> str:
+def build_user_info_text(
+	quota: int = 10_000_000,
+	used_quota: int = 2_000_000,
+) -> str:
 	return json.dumps({
 		'success': True,
 		'data': {
-			'quota': 10_000_000,
-			'used_quota': 2_000_000,
+			'quota': quota,
+			'used_quota': used_quota,
 			'display_name': 'browser-name',
 		},
 	})
@@ -284,6 +287,7 @@ class TestBrowserFlow:
 			{'status': 200, 'text': build_user_info_text()},
 			{'status': 200, 'text': build_checkin_status_text()},
 			{'status': 200, 'text': build_checkin_text()},
+			{'status': 200, 'text': build_user_info_text(quota=10_500_000, used_quota=2_250_000)},
 		])
 
 		with patch('core.checkin_service.async_playwright', return_value=manager):
@@ -295,7 +299,8 @@ class TestBrowserFlow:
 
 		assert success is True
 		assert fault is None
-		assert user_info is not None and user_info['quota'] == 20.0
+		assert user_info is not None and user_info['quota'] == 21.0
+		assert user_info['used_quota'] == 4.5
 		assert user_info['checkin_awarded'] == 500_000.0
 		assert account['access_token'] == 'browser-token'
 		assert account['api_user'] == '999'
@@ -305,7 +310,7 @@ class TestBrowserFlow:
 		assert service.updated_accounts_count == 1
 
 		calls = page.evaluate.await_args_list
-		assert len(calls) == 5, '应依次调用登录、撤销其他会话、用户信息、签到状态、签到'
+		assert len(calls) == 6, '应依次调用登录、撤销其他会话、用户信息、签到状态、签到、签到后用户信息'
 		login_arg = calls[0].args[1]
 		assert login_arg['url'] == '/api/user/login?turnstile='
 		assert login_arg['options']['method'] == 'POST'
@@ -318,6 +323,10 @@ class TestBrowserFlow:
 		assert checkin_arg['url'] == service.Config.URLs.CHECKIN
 		assert checkin_arg['options']['method'] == 'POST'
 		assert checkin_arg['options']['headers']['Authorization'] == 'Bearer browser-token'
+		refresh_arg = calls[5].args[1]
+		assert refresh_arg['url'] == '/api/user/self'
+		assert 'method' not in refresh_arg['options']
+		assert refresh_arg['options']['headers']['Authorization'] == 'Bearer browser-token'
 
 	@pytest.mark.asyncio
 	async def test_preflight_already_checked_in_skips_post(self):
@@ -377,6 +386,7 @@ class TestBrowserFlow:
 			{'status': 200, 'text': build_user_info_text()},
 			Exception('Page.evaluate: TimeoutError: signal timed out'),
 			{'status': 200, 'text': build_checkin_text()},
+			{'status': 200, 'text': build_user_info_text(quota=10_500_000)},
 		])
 
 		with patch('core.checkin_service.async_playwright', return_value=manager):
@@ -388,11 +398,45 @@ class TestBrowserFlow:
 
 		assert success is True
 		assert fault is None
-		assert user_info is not None and user_info['checkin_awarded'] == 500_000.0
+		assert user_info is not None
+		assert user_info['checkin_awarded'] == 500_000.0
+		assert user_info['quota'] == 21.0
 		assert service.waf_blocked is False
-		assert page.evaluate.await_count == 5
+		assert page.evaluate.await_count == 6
 		checkin_arg = page.evaluate.await_args_list[4].args[1]
 		assert checkin_arg['options']['method'] == 'POST'
+		refresh_arg = page.evaluate.await_args_list[5].args[1]
+		assert refresh_arg['url'] == '/api/user/self'
+
+	@pytest.mark.asyncio
+	async def test_post_checkin_refresh_failure_preserves_success(self):
+		service = CheckinService()
+		manager, page, _, _ = build_browser_harness([
+			{'status': 200, 'text': build_auth_bundle_text()},
+			{'status': 200, 'text': build_user_info_text()},
+			{'status': 200, 'text': build_checkin_status_text()},
+			{'status': 200, 'text': build_checkin_text()},
+			{'status': 503, 'text': ''},
+		])
+
+		with patch('core.checkin_service.logger.warning') as warning:
+			with patch('core.checkin_service.async_playwright', return_value=manager):
+				success, user_info, fault = await service._check_in_with_browser(
+					{'username': 'u', 'password': 'p'},
+					'账号',
+					build_privacy_handler(),
+				)
+
+		assert success is True
+		assert fault is None
+		assert user_info is not None
+		assert user_info['quota'] == 20.0
+		assert user_info['used_quota'] == 4.0
+		assert user_info['checkin_awarded'] == 500_000.0
+		assert service.waf_blocked is False
+		assert page.evaluate.await_count == 6
+		warning.assert_called_once()
+		assert '签到后余额刷新失败' in warning.call_args.args[0]
 
 	@pytest.mark.asyncio
 	async def test_login_waf_challenge_returns_upstream_fault(self):

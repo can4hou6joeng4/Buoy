@@ -24,12 +24,12 @@ def build_client(get_handler, post_handler):
 	return client
 
 
-def build_user_info_response():
+def build_user_info_response(quota=DEFAULT_QUOTA, used_quota=DEFAULT_USED_QUOTA):
 	return MockHttpClient.build_response(
 		status=200,
 		json_data={
 			'success': True,
-			'data': {'quota': DEFAULT_QUOTA, 'used_quota': DEFAULT_USED_QUOTA, 'display_name': '账号'},
+			'data': {'quota': quota, 'used_quota': used_quota, 'display_name': '账号'},
 		},
 	)
 
@@ -84,6 +84,7 @@ class TestCheckinStatusPreflight:
 		assert fault is None
 		assert user_info is not None and user_info['checkin_already_done'] is True
 		client.post.assert_not_awaited()
+		assert client.get.await_count == 2
 		assert service.waf_blocked is False
 
 	@pytest.mark.asyncio
@@ -94,14 +95,73 @@ class TestCheckinStatusPreflight:
 		(success, user_info, fault), client = await run_checkin(
 			service,
 			account,
-			[build_user_info_response(), build_status_response(checked_in_today=False)],
+			[
+				build_user_info_response(),
+				build_status_response(checked_in_today=False),
+				build_user_info_response(quota=DEFAULT_QUOTA + 800000, used_quota=6000000),
+			],
 			build_checkin_response(quota_awarded=800000),
 		)
 
 		assert success is True
 		assert fault is None
 		assert user_info is not None and user_info['checkin_awarded'] == 800000
+		assert user_info['quota'] == 51.6
+		assert user_info['used_quota'] == 12.0
+		assert [call.kwargs['url'] for call in client.get.call_args_list] == [
+			service.Config.URLs.USER_INFO,
+			service.Config.URLs.CHECKIN,
+			service.Config.URLs.USER_INFO,
+		]
 		client.post.assert_awaited_once()
+
+	@pytest.mark.asyncio
+	async def test_non_json_success_response_refreshes_balance(self):
+		service = CheckinService()
+		account = {'name': 'legacy-success', 'api_user': '1', 'access_token': 'token'}
+		post_response = MockHttpClient.build_response(
+			status=200,
+			text='check-in success',
+			json_error=json.JSONDecodeError('Expecting value', '', 0),
+		)
+
+		(success, user_info, fault), client = await run_checkin(
+			service,
+			account,
+			[
+				build_user_info_response(),
+				build_status_response(checked_in_today=False),
+				build_user_info_response(quota=DEFAULT_QUOTA + 500000),
+			],
+			post_response,
+		)
+
+		assert success is True
+		assert fault is None
+		assert user_info is not None and user_info['quota'] == 51.0
+		assert client.get.await_count == 3
+
+	@pytest.mark.asyncio
+	async def test_non_json_failure_response_does_not_refresh_balance(self):
+		service = CheckinService()
+		account = {'name': 'legacy-failure', 'api_user': '1', 'access_token': 'token'}
+		post_response = MockHttpClient.build_response(
+			status=200,
+			text='maintenance in progress',
+			json_error=json.JSONDecodeError('Expecting value', '', 0),
+		)
+
+		(success, user_info, fault), client = await run_checkin(
+			service,
+			account,
+			[build_user_info_response(), build_status_response(checked_in_today=False)],
+			post_response,
+		)
+
+		assert success is False
+		assert fault is None
+		assert user_info is not None and user_info['quota'] == 50.0
+		assert client.get.await_count == 2
 
 	@pytest.mark.asyncio
 	async def test_disabled_checkin_skips_post(self):
@@ -129,7 +189,11 @@ class TestCheckinStatusPreflight:
 		(success, user_info, fault), client = await run_checkin(
 			service,
 			account,
-			[build_user_info_response(), build_status_response(checked_in_today=None)],
+			[
+				build_user_info_response(),
+				build_status_response(checked_in_today=None),
+				build_user_info_response(),
+			],
 			build_checkin_response(),
 		)
 
@@ -150,13 +214,41 @@ class TestCheckinStatusPreflight:
 		(success, user_info, fault), client = await run_checkin(
 			service,
 			account,
-			[build_user_info_response(), html_response],
+			[build_user_info_response(), html_response, build_user_info_response()],
 			build_checkin_response(),
 		)
 
 		assert success is True
 		assert fault is None
 		client.post.assert_awaited_once()
+
+	@pytest.mark.asyncio
+	async def test_post_checkin_refresh_failure_preserves_success(self):
+		service = CheckinService()
+		account = {'name': 'refresh-failed', 'api_user': '1', 'access_token': 'token'}
+
+		with patch('core.checkin_service.logger.warning') as warning:
+			(success, user_info, fault), client = await run_checkin(
+				service,
+				account,
+				[
+					build_user_info_response(),
+					build_status_response(checked_in_today=False),
+					MockHttpClient.build_response(status=503),
+				],
+				build_checkin_response(quota_awarded=800000),
+			)
+
+		assert success is True
+		assert fault is None
+		assert user_info is not None
+		assert user_info['quota'] == 50.0
+		assert user_info['used_quota'] == 10.0
+		assert user_info['checkin_awarded'] == 800000
+		assert service.waf_blocked is False
+		assert client.post.await_count == 1
+		warning.assert_called_once()
+		assert '签到后余额刷新失败' in warning.call_args.args[0]
 
 	@pytest.mark.asyncio
 	async def test_status_waf_page_is_upstream_fault_and_stops_post(self):

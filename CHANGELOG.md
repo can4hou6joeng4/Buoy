@@ -9,7 +9,7 @@
 ## [Unreleased]
 
 #### Add
-* Telegram 默认额度通知改为 Rich Markdown 原生表格：「👤 账号」「💵 目前额度」「📊 已用额度」三列，金额右对齐，「🧮 合计」行加粗；通过 `sendRichMessage` 发送，安全转义账号名、错误及美元符号，保留缺失额度与异常提醒。历史自定义模板及显式 HTML/MarkdownV2 模式保持兼容；可用 `TELEGRAM_LAYOUT=table` 显式切换旧配置的通知布局，无需重填凭据。
+* Telegram 默认额度通知改为 Rich Markdown 原生表格：基础列为「👤 账号」「💵 目前额度」「📊 已用额度」，本次有真实签到时追加「🎁 签到奖励」列并显示「签到后额度」；金额右对齐，「🧮 合计」行加粗，通过 `sendRichMessage` 发送，安全转义账号名、错误及美元符号，保留缺失额度与异常提醒。历史自定义模板及显式 HTML/MarkdownV2 模式保持兼容；可用 `TELEGRAM_LAYOUT=table` 显式切换旧配置的通知布局，无需重填凭据。
 * 新增账号凭据失效的语义化识别：`/api/user/self` 返回 401/403 或响应体报「未登录」时，错误信息由裸 `HTTP 401` 改为「账号凭据已失效（HTTP 401）：需重新获取 session cookie，或为账号配置 username/password 自动刷新」，账号状态记为 `credential_expired`（仍计入失败数）。
 * 新增凭据集体失效的聚合告警：当所有账号（≥2 个）都因凭据失效而未签到时，只推送一条 `AnyRouter 账号凭据集体失效` 通知并给出处置动作，替代 N 条内容相同的逐账号失败通知；仍受 `NOTIFY_TRIGGERS` 约束。
 * 新增 `credential_expired_accounts`、`has_credential_expired`、`all_credential_expired` 模板变量，Actions Summary 同步展示「🔑 账号凭据失效」区块与失效账号清单。
@@ -25,6 +25,7 @@
 * 新增账号去重功能，当 `name` + `cookies` + `api_user` 完全一致时自动去重。
 
 #### Fix
+* 真实签到成功后重新请求 `/api/user/self` 刷新余额，使通知和余额历史基于签到后额度；刷新失败时保留已确认的签到成功状态与奖励，记录告警并沿用签到前余额快照。
 * Secret 写回失败时补充使用实际同步 Token 的只读权限诊断，限制日志输出为白名单响应头，并在退出时清空临时凭据；明确区分签到成功和账号配置持久化成功。
 * 修复 GitHub Actions Summary 中账号签到结果判断逻辑错误的问题：原来基于余额是否获取成功来判断，现在改为基于签到 API 的实际返回结果。
 * 修复余额变动时会额外发送第二条通知的问题，避免同一次运行产生重复提醒。
@@ -32,8 +33,8 @@
 #### Change
 * Telegram 默认模板每个账号一行展示「目前额度」和「已用额度」，底部保留合计，金额保留两位小数；移除单次变化、执行时间和签到统计；缺失额度显示「暂不可用」并注明合计范围，异常仍附必要提醒。
 * 账号验证逻辑调整：无效的账号配置会被忽略并记录日志，不再导致所有账号都无法执行。
-* 默认通知触发条件调整为仅在实际余额变化时通知，不再将首次运行视为余额变动通知。
-* Fork workflow 的 `NOTIFY_TRIGGERS` 配置改为优先读取仓库变量，并在未配置时默认回退到 `balance_changed`。
+* 默认通知触发条件调整为 `failed,balance_changed,first_seen,success`，每日首次真实签到成功后会发送成功汇总；所有账号均已签到的同日补跑仍保持静默。
+* Fork workflow 的 `NOTIFY_TRIGGERS` 配置改为优先读取手动输入的 `notify_triggers`，其次读取仓库变量，并在均未配置时默认回退到 `failed,balance_changed,first_seen,success`；`notify_triggers=always` 可用于单次人工补发。
 * Composite Action 新增 `notify-triggers` 输入，便于调用方显式控制通知触发时机。
 * GitHub Actions 中升级 `checkout`、`mise-action`、`pyright-action`，并将 Ruff 检查切换为本地命令执行，以消除 Node.js 20 弃用 warning 且尽量保持现有检查行为不变。
 

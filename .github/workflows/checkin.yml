@@ -6,6 +6,11 @@ on:
     - cron: '43 4 * * *'   # 北京时间 12:43，补跑
     - cron: '29 12 * * *'  # 北京时间 20:29，兜底
   workflow_dispatch:
+    inputs:
+      notify_triggers:
+        description: '本次手动运行使用的通知触发器；留空时读取仓库变量或默认值'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -49,8 +54,8 @@ jobs:
       TELEGRAM_NOTIF_CONFIG: ${{ secrets.TELEGRAM_NOTIF_CONFIG }}
       # table 显式选择内置 Rich Markdown 表格，覆盖旧 Secret 的模板/格式，保留凭据及通知选项
       TELEGRAM_LAYOUT: ${{ vars.TELEGRAM_LAYOUT }}
-      # 通知触发条件（默认在失败、任意账号余额变化、新增账号首次建立基线时通知，可通过仓库变量 NOTIFY_TRIGGERS 覆盖）
-      NOTIFY_TRIGGERS: ${{ vars.NOTIFY_TRIGGERS || 'failed,balance_changed,first_seen' }}
+      # 通知触发条件（手动输入优先，其次仓库变量；默认在失败、任意账号余额变化、新增账号首次建立基线、任意账号成功签到时通知）
+      NOTIFY_TRIGGERS: ${{ inputs.notify_triggers || vars.NOTIFY_TRIGGERS || 'failed,balance_changed,first_seen,success' }}
     steps:
       - name: 📥 检出代码
         uses: actions/checkout@v6

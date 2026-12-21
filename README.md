@@ -56,7 +56,8 @@
 
 > ⚠️ 关于签到时间的特别说明：
 > - GitHub Actions 的计划任务可能[延迟或漏触发](https://docs.github.com/zh/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)，无法保证准点或当天必定执行。错峰和冗余槽位只能降低漏签风险；必要时可在 Actions 页面通过 `Run workflow` 手动补跑。
-> - AnyRouter 当前为每日签到一次。每次运行先检查当天状态，已签到的账号跳过重复签到请求；所有账号均确认今日已签到时，默认不再重复发送成功通知。
+> - AnyRouter 当前为每日签到一次。每次运行先检查当天状态，已签到的账号跳过重复签到请求；每日首次真实签到成功后会发送一次通知，同日后续确认已签到的补跑仍不重复发送。
+> - 需要人工补发一次通知时，可在 `Run workflow` 中填写 `notify_triggers=always`；该值只覆盖本次手动运行，不会修改仓库变量。
 
 签到成功后将在 Summary 面板展示签到结果：
 
@@ -102,8 +103,8 @@ jobs:
           dingtalk-notif-config: ${{ secrets.DINGTALK_NOTIF_CONFIG }}
           email-notif-config: ${{ secrets.EMAIL_NOTIF_CONFIG }}
           telegram-notif-config: ${{ secrets.TELEGRAM_NOTIF_CONFIG }}
-          # 可选：通知触发条件，默认在失败、任意账号余额变化、新增账号首次建立基线时通知
-          notify-triggers: failed,balance_changed,first_seen
+          # 可选：通知触发条件，默认在失败、任意账号余额变化、新增账号首次建立基线、任意账号成功签到时通知
+          notify-triggers: failed,balance_changed,first_seen,success
           # 可选：账号之间的请求间隔秒数，默认 300，用于规避 WAF 频率控制
           account-delay-seconds: 300
           # 可选：接口签到被 WAF/网络故障阻断时，改用完整浏览器会话兜底，默认 true
@@ -183,6 +184,8 @@ httpx 撞击 WAF；浏览器流程也失败时，将该账号归为 `upstream_fa
 响应缺失、非 JSON、非 200 或字段类型异常时仍会继续原签到流程，避免接口演进导致漏签。成功响应中的
 `data.quota_awarded` 与 `data.checkin_date` 一旦出现就会校验：额度必须是非负整数，日期必须是合法的
 `YYYY-MM-DD`；字段异常时记为无法验证，不会向通知层报告未经确认的奖励。
+真实签到成功后会再次请求 `GET /api/user/self` 刷新余额，通知与余额历史使用签到后的额度；刷新失败不会改变
+已确认的签到成功状态与奖励，日志会记录告警并沿用签到前余额快照。
 
 > 兼容性说明：仓库内置的 Fork 工作流只加载 `ANYROUTER_ACCOUNTS`，并以它作为自动写回的唯一持久化目标；
 > 已经存储在 Environment 中的 `ANYROUTER_ACCOUNT_*` Secret 不会被该工作流读取。复合 Action 和本地运行仍支持
@@ -287,7 +290,7 @@ ANYROUTER_ACCOUNT_12427_ALICE='{"access_token": "new_token"}'  # ✅ 可添加�
   - [.env.test.example](.env.test.example) 中的简单示例
   - [自定义通知模板](#自定义通知模板)，展示自定义模板的使用方法，并展示了一些配置后的示例效果
 
-Telegram 表格在本次有真实签到时会在额度表追加 `🎁 签到奖励` 列，并将额度列标为「签到前额度」，直接显示每个账号本次获得的奖励，避免与余额变化混淆。
+Telegram 表格在本次有真实签到时会在额度表追加 `🎁 签到奖励` 列，并将额度列标为「签到后额度」，直接显示每个账号本次获得的奖励，避免与余额变化混淆。
 
 您可以在 `Environment secrets` 中添加相应的敏感配置。如下图所示：
 <img src="/assets/github-env-notif-config-example.png" alt="环境变量配置示例" width="500" style="max-width: 100%;" />
@@ -304,13 +307,13 @@ Telegram 表格在本次有真实签到时会在额度表追加 `🎁 签到奖�
 - `always`：总是发送
 - `never`：从不发送
 
-[默认配置](src/notif/trigger_manager.py#L11)为 `NOTIFY_TRIGGERS='failed,balance_changed,first_seen'`，即账号失败、任意账号余额变化、或新增账号首次建立余额基线时发送提醒。
+[默认配置](src/notif/trigger_manager.py#L11)为 `NOTIFY_TRIGGERS='failed,balance_changed,first_seen,success'`，即账号失败、任意账号余额变化、新增账号首次建立余额基线，或每日首次真实签到成功时发送提醒。
 
 当所有账号均确认「今日已签到」且本次无需新签到时，跳过同日重复的成功通知，即使余额或已用额度发生变化，也不再重复发送 Telegram、邮件等提醒。判断使用站点返回的当天签到状态；到下一签到日重新执行签到后，恢复按上述触发器通知。部分账号失败、上游故障或签到状态尚未确认时仍按原规则处理；余额缓存与凭据写回照常执行。显式配置 `always` 仍会每次通知，`never` 仍优先禁止通知。
 
-Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，若未配置则回退到 `failed,balance_changed,first_seen`。您也可以在 Composite Action 中通过 `notify-triggers` 输入覆盖默认值。
+Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，若未配置则回退到 `failed,balance_changed,first_seen,success`。您也可以在 Composite Action 中通过 `notify-triggers` 输入覆盖默认值。
 
-您可通过设置该环境变量达到自定义通知时机的目的，比如将 `NOTIFY_TRIGGERS` 设置为 `failed,balance_changed,first_seen`，则会在账号失败时立即提醒，在任意账号余额变化时发送成功汇总，并在新增账号首次验证成功时发送提醒。
+您可通过设置该环境变量达到自定义通知时机的目的，比如将 `NOTIFY_TRIGGERS` 设置为 `failed,balance_changed,first_seen,success`，则会在账号失败、任意账号余额变化、新增账号首次验证成功，以及每日首次真实签到成功时发送提醒。
 
 <details>
 <summary>旧版本（本次变更前）默认通知时机为：</summary>
@@ -429,7 +432,7 @@ Fork 本仓库内置的 workflow 默认读取仓库变量 `NOTIFY_TRIGGERS`，�
 
 以上变量在 `title` 和 `content` 模板中**均可使用**。
 
-Telegram 默认模板使用 [Rich Markdown](https://core.telegram.org/bots/api#rich-message-formatting-options) 原生表格，三列为「👤 账号」「💵 目前额度」「📊 已用额度」，金额右对齐，最后一行加粗显示「🧮 合计」。金额统一保留两位小数，不展示单次消耗、额度变化、执行时间或签到统计。账号的缺失金额显示「暂不可用」，已经取得的单项金额仍会展示；合计仅纳入本次获取到完整额度数据的账号，缺失时注明汇总范围，全部缺失时合计显示「暂不可用」。凭据失效、签到失败及上游故障仍附必要提醒，通知时机继续由 `NOTIFY_TRIGGERS` 控制。
+Telegram 默认模板使用 [Rich Markdown](https://core.telegram.org/bots/api#rich-message-formatting-options) 原生表格，基础列为「👤 账号」「💵 目前额度」「📊 已用额度」；本次有真实签到时追加「🎁 签到奖励」列，并将额度列标为「签到后额度」。金额右对齐，最后一行加粗显示「🧮 合计」，统一保留两位小数，不展示单次消耗、额度变化、执行时间或签到统计。账号的缺失金额显示「暂不可用」，已经取得的单项金额仍会展示；合计仅纳入本次获取到完整额度数据的账号，缺失时注明汇总范围，全部缺失时合计显示「暂不可用」。凭据失效、签到失败及上游故障仍附必要提醒，通知时机继续由 `NOTIFY_TRIGGERS` 控制。
 
 默认 `platform_settings.message_type` 为 `RichMarkdown`，通过 [`sendRichMessage`](https://core.telegram.org/bots/api#sendrichmessage) 发送，需使用支持 Rich Messages 的 Telegram 客户端；普通 `sendMessage` 的 `MarkdownV2` 不支持原生表格。已有自定义模板未声明消息格式时仍使用 HTML，显式配置 HTML 或 MarkdownV2 时继续使用原发送接口和旧模板。自定义 Rich Markdown 模板需要显式指定 `RichMarkdown`，推荐复用已转义的 `{{ telegram_balance_table }}`，避免账号名中的竖线、换行、HTML 或 Markdown 符号破坏表格。默认模板已处理美元符号，避免金额被识别为公式。
 

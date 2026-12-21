@@ -151,7 +151,7 @@ class TestAlreadyCheckedInNotifications:
 
 	@pytest.mark.asyncio
 	@pytest.mark.parametrize('fresh_account_index', [0, 1])
-	@pytest.mark.parametrize('triggers', ['success', 'balance_changed'])
+	@pytest.mark.parametrize('triggers', [None, 'success', 'balance_changed'])
 	async def test_mixed_already_done_and_new_checkin_notifies_with_reward(
 		self, app_factory, fresh_account_index, triggers
 	):
@@ -172,6 +172,21 @@ class TestAlreadyCheckedInNotifications:
 		assert notification.accounts[fresh_account_index].balance_changed is True
 		assert notification.accounts[1 - fresh_account_index].checkin_awarded is None
 		assert notification.accounts[1 - fresh_account_index].balance_changed is False
+
+	@pytest.mark.asyncio
+	async def test_default_triggers_notify_new_checkin_without_balance_change(self, app_factory):
+		"""真实签到成功即使余额未变化，也应由默认 success 触发器发送一次通知。"""
+		app = app_factory([_success_result(already_done=False) for _ in STANDARD_ACCOUNTS])
+		_seed_balances(app)
+
+		await _run(app)
+
+		app.notification_kit.push_message.assert_awaited_once()
+		app.notification_kit.push_raw_message.assert_not_awaited()
+		notification = app.notification_kit.push_message.await_args.args[0]
+		assert notification.stats.success_count == len(STANDARD_ACCOUNTS)
+		assert all(account.balance_changed is False for account in notification.accounts)
+		assert app.github_reporter.generate_summary.call_args.kwargs['notify_reasons'] == ['账号成功']
 
 	@pytest.mark.asyncio
 	@pytest.mark.parametrize(
@@ -283,7 +298,8 @@ class TestAlreadyCheckedInNotifications:
 			assert summary['notify_reasons'] == ['配置了 never 触发器']
 
 	@pytest.mark.asyncio
-	async def test_new_checkin_on_next_service_day_notifies_again(self, app_factory, monkeypatch):
+	@pytest.mark.parametrize('triggers', [None, 'success'])
+	async def test_new_checkin_on_next_service_day_notifies_again(self, app_factory, monkeypatch, triggers):
 		"""新签到、同日已签到、次日新签到依服务结果分别通知、跳过、再次通知。"""
 		for timestamp, already_done, expected_notify in [
 			('2026-01-01 08:00:00', False, True),
@@ -295,7 +311,7 @@ class TestAlreadyCheckedInNotifications:
 					_success_result(already_done=already_done, awarded=None if already_done else 500000)
 					for _ in STANDARD_ACCOUNTS
 				],
-				'success',
+				triggers,
 			)
 			monkeypatch.setattr(app, '_build_timestamp', Mock(return_value=(timestamp, 'CST')))
 

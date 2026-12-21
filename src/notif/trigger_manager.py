@@ -7,11 +7,12 @@ from tools.logger import logger
 class NotifyTriggerManager:
 	"""通知触发器管理器"""
 
-	# 默认触发器：失败、任意余额变化、新增账号首次建立基线时发送通知
+	# 默认触发器：失败、任意余额变化、新增账号首次建立基线、任意成功签到
 	DEFAULT_TRIGGERS = {
 		NotifyTrigger.FAILED,
 		NotifyTrigger.BALANCE_CHANGED,
 		NotifyTrigger.FIRST_SEEN,
+		NotifyTrigger.SUCCESS,
 	}
 	ENV_KEY = 'NOTIFY_TRIGGERS'
 

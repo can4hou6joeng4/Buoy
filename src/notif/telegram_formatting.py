@@ -17,7 +17,7 @@ def build_balance_table(accounts: list[AccountResult], total_quota: str, total_u
 	has_award = bool(awarded_accounts)
 	if has_award:
 		lines = [
-			'| 👤 账号 | 💵 签到前额度 | 📊 已用额度 | 🎁 签到奖励 |',
+			'| 👤 账号 | 💵 签到后额度 | 📊 已用额度 | 🎁 签到奖励 |',
 			'| :--- | ---: | ---: | ---: |',
 		]
 	else:
